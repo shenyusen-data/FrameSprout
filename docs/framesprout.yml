@@ -1,0 +1,29 @@
+# Copy to .github/workflows/framesprout.yml in the trusted downstream repository.
+# Store the reviewed FrameSprout source under tools/framesprout/ and approve
+# framesprout.json at the repository root before enabling this workflow.
+name: Validate synthetic example
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  example:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.12'
+      - name: Install reviewed dependencies
+        run: python -m pip install "./tools/framesprout[notebook]"
+      # Add a separate install step for any reviewed project dependencies.
+      - name: Check the approved example
+        run: framesprout check --trusted --frozen

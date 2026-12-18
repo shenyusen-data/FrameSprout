@@ -1,0 +1,50 @@
+{
+  "columns": {
+    "workshops.csv": {
+      "track": {
+        "type": "string",
+        "values": [
+          "Python",
+          "SQL",
+          "Design"
+        ]
+      }
+    },
+    "seats.csv": {
+      "status": {
+        "type": "string",
+        "values": [
+          "confirmed",
+          "cancelled"
+        ]
+      },
+      "hours": {
+        "type": "integer",
+        "values": [
+          1,
+          2,
+          3
+        ]
+      }
+    }
+  },
+  "joins": [
+    {
+      "left": "workshops.csv",
+      "right": "seats.csv",
+      "on": [
+        "workshop_id"
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "variable": "summary",
+      "min_rows": 2,
+      "columns": [
+        "track",
+        "total_hours"
+      ]
+    }
+  ]
+}
