@@ -4,7 +4,21 @@ Generate small CSV fixtures for a pandas project whose data cannot ship with the
 
 [中文](README.md) · [Examples](examples) · [Test evidence](docs/TESTING.md) · [Optional Actions template](docs/framesprout.yml)
 
-## Try it
+## 0.2.0 · Start with a GitHub URL
+
+On Windows, launch the separately distributed `FrameSprout.exe`, paste a public repository URL and press Enter. Alternatively, install the runner once with `python -m pip install ".[runner]"` from this source directory. Then try
+
+```sh
+framesprout https://github.com/shenyusen-data/FrameSprout --open
+```
+
+The default mode downloads a bounded public snapshot and interprets supported pandas operations. It reads small existing CSVs in memory, synthesizes missing inputs, checks table outputs and reports unsupported statements. **Replay never executes the repository's Python or installs its dependencies.** A successful replay covers the supported tabular path only.
+
+Use `framesprout repo --archive repo.zip` offline, `--entry folder/main.py` to select a file, `--ref v0.1.0` to pin a revision, or `--synthetic` to replace existing tables too. The desktop app stores reports under `~/FrameSprout/.framesprout/runs/`. The CLI uses `.framesprout/runs/` in the current working directory.
+
+For actual execution from a remote repository, the CLI additionally requires `--trusted`, `--entry` and `--ref` with a reviewed full 40-character commit ID. This stages one entry with synthetic inputs. It has host access. Never enable it on unfamiliar code. See the [repository guide](docs/REPOSITORY.md) for limits, exit codes and examples.
+
+## Try a local example
 
 Use a virtual environment with Python 3.11 or newer. Start in the extracted source directory. Review [the example](examples/shop/main.py) before executing it.
 

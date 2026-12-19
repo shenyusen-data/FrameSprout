@@ -1,0 +1,359 @@
+"""Per-entry processing for public snapshots. No target imports or interpreter calls."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import zipfile
+from pathlib import PurePosixPath
+
+from .analyze import Analyzer
+from .generate import accepts, save_samples, synthesize
+from .model import Problem, contained, dump, name_ok, require
+from .report import ai_handoff
+from .snapshot import MIB, Snapshot
+
+
+def locate(snapshot, entry, table):
+    local = (PurePosixPath(entry).parent / table).as_posix()
+    matches = list(dict.fromkeys(k for k in (local, table) if k in snapshot.files))
+    if len(matches) > 1:
+        return {"state": "ambiguous", "options": matches}
+    if not matches:
+        return {"state": "missing"}
+    key = matches[0]
+    if snapshot.files[key].file_size > 2 * MIB:
+        return {"state": "large", "path": key}
+    return {"state": "present", "path": key}
+
+
+def inspect_table(raw, src):
+    """Read a bounded prefix without interpreting formulas or following paths."""
+    if raw.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        return "lfs", None, []
+    if not raw.strip():
+        return "empty", None, []
+    f = io.StringIO(raw.decode(src.encoding), newline="")
+    reader = csv.reader(f, delimiter=src.delimiter, strict=True)
+    names = next(reader, None) if src.header else src.order
+    if (
+        not names
+        or len(names) > 250
+        or len(set(names)) != len(names)
+        or not all(name_ok(n) for n in names)
+    ):
+        return "unusable", None, []
+    count = 0
+    max_rows = min(1000, 100000 // len(names))
+    for row in reader:
+        if not row:
+            continue
+        if len(row) != len(names) or any(len(s) > 4096 or "\x00" in s for s in row):
+            return "unusable", None, []
+        count += 1
+        if count > max_rows:
+            return "large", None, names
+    if not count:
+        return "empty", None, names
+    return "present", raw, names
+
+
+def analyze_entry(units, name, hints):
+    walker = Analyzer(name, hints)
+    walker.infer_shared = True
+    return walker.run_units(units)
+
+
+def csv_bytes(src, fields):
+    f = io.StringIO(newline="")
+    w = csv.writer(f, delimiter=src.delimiter, lineterminator="\n")
+    order = src.order or sorted(fields)
+    if src.header:
+        w.writerow(order)
+    w.writerows(zip(*(fields[k] for k in order), strict=True))
+    return f.getvalue().encode(src.encoding)
+
+
+def align_keys(model, frames, available):
+    """Bridge joins in RAM only. Never persist values copied from an existing file."""
+    linked = {}
+    for left, right in model.joins:
+        if (left[0] in available) != (right[0] in available):
+            old, new = (left, right) if left[0] in available else (right, left)
+            linked.setdefault(old[0], []).append((old[1], new))
+    updates = {}
+    for file, pairs in linked.items():
+        src = model.sources[file]
+        reader = csv.reader(
+            io.StringIO(available[file].decode(src.encoding), newline=""), delimiter=src.delimiter
+        )
+        head = next(reader) if src.header else src.order
+        cols = src.order or head
+        require(all(c in cols for c, _ in pairs), "已有表缺少关联列。")
+        indexes = [cols.index(c) for c, _ in pairs]
+        keys = list(
+            dict.fromkeys(
+                tuple(row[i] for i in indexes) for row in reader if row and all(row[i] for i in indexes)
+            )
+        )
+        require(keys, "已有表缺少可用关联值。")
+        for i, (_, ref) in enumerate(pairs):
+            column = frames[ref[0]][ref[1]]
+            replacements = [keys[j % len(keys)][i] for j in range(len(column))]
+            require(
+                id(column) not in updates or updates[id(column)] == replacements,
+                "多个已有表的关联键不一致。",
+            )
+            updates[id(column)] = replacements
+    for fields in frames.values():
+        for col in fields.values():
+            if id(col) in updates:
+                col[:] = updates[id(col)]
+    return bool(updates)
+
+
+def execute(model, units, buffers, expect, folder, record, real):
+    try:
+        from .replay import Replay, Unsupported, meta
+    except ImportError:
+        record.update(
+            status="needs_input", error="缺少 pandas，请安装 FrameSprout 的 runner 扩展后重试。"
+        )
+        return
+    vm = Replay(model, buffers)
+    record["trace"] = vm.trace
+    record["merge_rows"] = vm.merges
+    record["skipped_imports"] = vm.skips
+    try:
+        vm.run(units)
+        checks = []
+        require(set(model.sources) == vm.reads, "实际读取的输入与推断清单不一致。")
+        for rule in expect:
+            if "file" in rule:
+                name = rule["file"]
+                require(name not in model.sources, "不能把输入当作结果。")
+                raw = vm.outputs.get(name)
+                info = None
+                if raw:
+                    reader = csv.reader(io.StringIO(raw.decode("utf8"), newline=""))
+                    cols = next(reader, [])
+                    info = {"rows": sum(1 for row in reader if row), "columns": cols}
+            else:
+                name = rule["variable"]
+                info = meta(vm.display if name == "@display" else vm.env.get(name))
+            passed = bool(
+                info
+                and info["rows"] >= rule.get("min_rows", 1)
+                and set(rule.get("columns", [])) <= set(info["columns"])
+            )
+            checks.append(
+                {
+                    "name": name,
+                    "passed": passed,
+                    "rows": info["rows"] if info else None,
+                    "width": len(info["columns"]) if info else None,
+                }
+            )
+        record["checks"] = checks
+        require(checks, "没有可验收的表格结果。请添加 expect 规则。")
+        if not all(c["passed"] for c in checks):
+            record.update(status="failed", error="结果为空、缺少规定列，或不满足最低行数。")
+        else:
+            record["status"] = "replayed"
+        if not real:
+            if record["status"] == "replayed":
+                record["preview"] = vm.preview(expect[-1])
+            for name, raw in vm.outputs.items():
+                path = contained(folder / "outputs", name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as f:
+                    f.write(raw)
+                record.setdefault("exports", []).append(name)
+    except Unsupported as exc:
+        record.update(status="partial" if vm.reads else "unsupported", error=str(exc), at=vm.at)
+    except Problem as exc:
+        record.update(status="failed", error=str(exc), at=vm.at)
+    except Exception as exc:
+        # pandas errors can contain data. Keep diagnostics structural.
+        record.update(
+            status="failed", error=f"{type(exc).__name__} · 请核对数据类型、列名与语法。", at=vm.at
+        )
+    finally:
+        record["reads"] = sorted(vm.reads)
+
+
+def trusted_entry(snapshot, model, folder, record):
+    from .runner import run
+
+    require(record["expect"], "未识别到输出，无法验收。")
+    root = folder / "reviewed"
+    root.mkdir()
+    target = contained(root, model.entry)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = snapshot.read(model.entry, 2 * MIB)
+    if model.entry.lower().endswith(".ipynb"):
+        # Discard stored outputs, metadata and rich content while retaining cell numbering.
+        document = json.loads(raw.decode("utf-8-sig"))
+        cells = [
+            {"cell_type": "code", "source": c.get("source", "")}
+            if c.get("cell_type") == "code"
+            else {"cell_type": "markdown", "source": ""}
+            for c in document["cells"]
+        ]
+        dump(target, {"cells": cells})
+    else:
+        with target.open("xb") as f:
+            f.write(raw)
+    ex = run(root, folder, model, record["expect"], 60, [])
+    record["execution"] = ex
+    record["status"] = "passed" if ex["passed"] else "failed"
+    record["merge_rows"] = ex.get("merge_rows", [])
+    record["checks"] = [
+        {
+            "name": c["name"],
+            "passed": c["passed"],
+            "rows": c.get("rows"),
+            "width": c.get("column_count"),
+        }
+        for c in ex.get("checks", [])
+        if c["name"] != "input coverage"
+    ]
+    if not ex["passed"]:
+        record["error"] = ex.get("error", "输入或输出断言未通过。")
+        record["at"] = f"{model.entry} " + (
+            "cell " + str(ex["cell"]) if ex.get("cell") else str(ex.get("line", ""))
+        )
+
+
+def process(snapshot, name, units, options, folder, record):
+    hints = options.get("hints", {})
+    model = analyze_entry(units, name, hints)
+    existing = {}
+    headers = {}
+    manifest = record["inputs"]
+    for key, src in model.sources.items():
+        item = manifest[key] = locate(snapshot, name, key)
+        if item["state"] == "present":
+            try:
+                state, raw, names = inspect_table(snapshot.read(item["path"], 2 * MIB), src)
+                item["state"] = state
+                if raw is not None:
+                    existing[key] = raw
+                if names and not src.cols:
+                    headers[key] = {col: {"type": "string"} for col in names}
+            except (UnicodeError, csv.Error, Problem):
+                item["state"] = "unusable"
+    if headers:
+        model = analyze_entry(
+            units, name, {**hints, "columns": {**hints.get("columns", {}), **headers}}
+        )
+        model.note(name, "只从已有表头取得列名，未指定的类型需复核。", blocking=False)
+    for key, src in model.sources.items():
+        manifest[key]["columns"] = {c: col.kind for c, col in src.cols.items()}
+    record.update(
+        issues=model.issues,
+        evidence=model.evidence(),
+        schema=model.schema(),
+        expect=hints.get("expect", model.default_expect()),
+    )
+    if model.blocked or any(s["state"] == "ambiguous" for s in manifest.values()):
+        record.update(status="needs_input", error="输入或路径存在歧义，需人工确认。")
+        return
+    if options["mode"] == "scan":
+        record["status"] = "scanned"
+        return
+    if options["synthetic"]:
+        existing = {}
+    rows, seed = options["rows"], options["seed"]
+    frames = {}
+    if set(model.sources) != set(existing):
+        frames = synthesize(model, rows, seed)
+        frames = {k: v for k, v in frames.items() if k not in existing}
+        # Bound serialized output in addition to the generator's cell count.
+        budget = 0
+        for key, values in frames.items():
+            budget += len(csv_bytes(model.sources[key], values))
+            require(budget <= 12 * MIB, "样本超过 12 MiB，请减少 --rows。")
+        save_samples(folder / "samples", model, frames)
+        (folder / "samples" / "SYNTHETIC.md").write_text(
+            f"模拟测试数据 · {rows} 行 / 表 · Seed {seed}。仅用于测试，不代表真实结论。请按文本查看来自外部项目的字段和值。\n",
+            encoding="utf8",
+        )
+    record["generated"] = sorted(frames)
+    record["existing"] = sorted(existing)
+    record["coverage"] = [
+        {
+            "file": f["file"],
+            "column": f["column"],
+            "op": f["op"],
+            "matched": sum(accepts(v, f) for v in frames[f["file"]][f["column"]]),
+            "total": rows,
+        }
+        for f in model.filters
+        if f["file"] in frames
+    ]
+    if options["mode"] == "generate":
+        record["status"] = "generated"
+        return
+    if options["mode"] == "trusted":
+        trusted_entry(snapshot, model, folder, record)
+        return
+    record["aligned"] = align_keys(model, frames, existing)
+    buffers = {**existing, **{k: csv_bytes(model.sources[k], v) for k, v in frames.items()}}
+    execute(model, units, buffers, record["expect"], folder, record, bool(existing))
+
+
+def evaluate(data, options, folder):
+    snap = Snapshot(data)
+    if options["mode"] == "trusted":
+        require(
+            snap.commit
+            and snap.commit == options.get("commit")
+            and options.get("entry")
+            and options.get("synthetic"),
+            "快照与确认过的提交不符，已阻止执行。",
+        )
+    info, entries = snap.discover(options.get("entry"), options["limit"])
+    report = {"snapshot_sha256": snap.digest, "commit": snap.commit, "inventory": info, "entries": []}
+    for i, (name, units) in enumerate(entries, 1):
+        sub = folder / f"case-{i:02d}"
+        sub.mkdir()
+        record = {"entry": name, "dir": sub.name, "status": "error", "inputs": {}, "generated": []}
+        report["entries"].append(record)
+        try:
+            process(snap, name, units, options, sub, record)
+        except Problem as exc:
+            record.update(status="needs_input", error=str(exc))
+        except (
+            OSError,
+            UnicodeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+            IndexError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            csv.Error,
+            zipfile.BadZipFile,
+        ) as exc:
+            record.update(status="error", error=f"{type(exc).__name__} · 无法处理此入口。")
+        dump(sub / "report.json", record)
+        if record.get("schema"):
+            ai_handoff(sub, record, record["schema"])
+    return report
+
+
+def worker():
+    import sys
+    from pathlib import Path
+
+    opts = json.loads(sys.stdin.buffer.readline(1_000_001))
+    try:
+        report = evaluate(sys.stdin.buffer.read(40 * MIB + 1), opts, Path.cwd())
+    except Problem as exc:
+        report = {"error": str(exc)}
+    except Exception as exc:
+        report = {"error": f"无法解析仓库快照（{type(exc).__name__}）。"}
+    dump(Path("analysis.json"), report)

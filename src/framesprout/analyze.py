@@ -97,6 +97,7 @@ class Analyzer:
         self.used_joins = set()
         self.used_paths = set()
         self.implicit = []
+        self.infer_shared = False
 
     def place(self, node):
         line = getattr(node, "lineno", 1)
@@ -277,6 +278,11 @@ class Analyzer:
                     lkeys = rkeys = j["on"]
                     self.used_joins.add(i)
                     break
+            if not lkeys and self.infer_shared and left.sealed and right.sealed:
+                shared = set(left.columns) & set(right.columns)
+                if len(shared) == 1:
+                    lkeys = rkeys = sorted(shared)
+                    self.warn(node, f"唯一同名列 {lkeys[0]!r} 暂作关联键，请复核。", False)
             if not lkeys:
                 self.warn(
                     node,
@@ -843,8 +849,11 @@ class Analyzer:
         return UNKNOWN
 
     def run(self, path):
+        return self.run_units(read_units(path))
+
+    def run_units(self, units):
         m = self.model
-        for cell, source in read_units(path):
+        for cell, source in units:
             self.cell = cell
             if cell and any(line.lstrip().startswith(("%", "!", "?")) for line in source.splitlines()):
                 m.note(cell, "Magic or shell syntax is outside the supported Python subset.")

@@ -4,7 +4,21 @@
 
 [English](README.en.md) · [使用细节与限制](docs/GUIDE.md) · [本地验证记录](docs/TESTING.md) · [GitHub Actions 模板](docs/framesprout.yml)
 
-## 先试订单示例
+## 0.2.0 · 粘贴一个 GitHub 地址
+
+Windows 用户双击 `FrameSprout.exe`，粘贴公开仓库首页地址，按回车。也可以点 **试跑示例** 或 **选择本地 ZIP**。桌面版独立于源码包分发，内含 pandas。结果保存在个人主目录下的 `FrameSprout/.framesprout/runs/`，每次使用新目录。
+
+使用命令行时，在本项目根目录执行一次 `python -m pip install ".[runner]"`。之后从任意要保存报告的目录运行
+
+```sh
+framesprout https://github.com/shenyusen-data/FrameSprout --open
+```
+
+**这条命令能做什么？** 工具从公开快照找出 pandas 入口，在每个入口旁和仓库根目录查找 CSV。已有的小表在内存中参与计算，缺失的表按代码需要生成。报告显示每一步的行数、模拟结果、卡住的位置和 CSV 下载链接。示例仓库的 v0.1.0 快照包含三个入口，默认生成五张缺失表，订单、发货和出席统计分别输出 3、2、3 行。
+
+**默认采用受限回放。** 工具解析源码后用内置 pandas 执行支持的操作，不直接执行陌生 Python，也不自动安装仓库依赖。遇到不支持的语句会给出位置或复核提示。全程无须 API 密钥。希望执行审阅过的原始入口时，请阅读[仓库模式与执行边界](docs/REPOSITORY.md)。
+
+## 本地脚本与 Notebook
 
 项目需要 Python 3.11 或更高版本。建议使用独立虚拟环境。在解压后的项目根目录运行以下命令。最后一步会运行随包提供的 [main.py](examples/shop/main.py)，请先读过它。
 

@@ -1,4 +1,20 @@
-# FrameSprout 0.1.0 验证记录
+# FrameSprout 验证记录
+
+## 0.2.0 · 仓库模式
+
+Windows 11 / Python 3.14.4 / pandas 3.1.2。本地 `python -m pytest -q` 通过 **199 项**。其中新增 85 项覆盖地址和归档校验、入口选择、已有文件保护、受限回放、错误归因、固定提交和真实执行。测试套件用本地生成的快照代替远端请求，在线检查另行进行。
+
+| 实际输入 | 结果 |
+| --- | --- |
+| [FrameSprout 首版](https://github.com/shenyusen-data/FrameSprout/tree/5fe57782bf48328a44779eee446459dd93b4fe6b) | 扫描 21 个文件，3 个入口、5 份缺失输入、5 份模拟表。三个回放结果分别为 3、2、3 行。Windows 打包程序通过公开地址独立完成同一流程。 |
+| [KeithGalli/pandas](https://github.com/KeithGalli/pandas/tree/d0025fc924d0eb00aa65a157e5086001fda0b780) | 识别已有 800 行数据，analysis.py 的回放展示 5 行。Notebook 涉及位置索引等未支持语法，整体标为部分完成。未执行第三方 Python。 |
+| 仅写 CSV 的采集仓库 | 未发现可用入口，未编造 CSV 输入。 |
+| 混合数据和 Notebook | 仅保存缺失表的模拟数据，已有表的关联值仅在内存中对齐。固定快照的三份自有示例分别用回放与真实执行验证输出行数。 |
+| 桌面入口 | 在 Tk 组件测试中验证了无效地址、本地 ZIP、运行状态和报告打开请求。测试替换了浏览器启动函数。 |
+
+Windows 构建使用 PyInstaller 6.22.3。受限回放只覆盖所支持的操作，未验证 Linux、macOS、远程 CI、所有 pandas 版本和任意第三方仓库。默认的 URL 模式不会主动执行下载的源码。
+
+## 0.1.0 · 历史验证记录
 
 [项目首页](../README.md) · [English](../README.en.md) · [离线试算](demo.html) · [实际验收报告](example-report.html)
 

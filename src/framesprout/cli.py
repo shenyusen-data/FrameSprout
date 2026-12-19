@@ -69,6 +69,9 @@ def parser():
                 default=[],
                 help="Also stage this relative .py helper (repeatable).",
             )
+    from .repository import add_parser
+
+    add_parser(sub)
     a = sub.add_parser("accept", help="Create a new contract from a verified run, never replace one.")
     a.add_argument("run", help="Path to a passed run under .framesprout/runs/.")
     a.add_argument("--json", action="store_true")
@@ -252,10 +255,17 @@ def display(result, as_json):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and (argv[0].startswith("https://") or ("/" in argv[0] and not argv[0].startswith("-"))):
+        argv.insert(0, "repo")
     args = parser().parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     root = Path.cwd().resolve()
+    if args.action == "repo":
+        from .repository import command
+
+        return command(args, root)
     result = {
         "tool": "framesprout",
         "version": __version__,
