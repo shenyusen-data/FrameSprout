@@ -50,7 +50,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def download(url):
     opener = urllib.request.build_opener(NoRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "FrameSprout/0.2", "Accept": "application/zip"}
+        url, headers={"User-Agent": "FrameSprout/0.4", "Accept": "application/zip"}
     )
     end = time.monotonic() + 60
     try:
@@ -183,6 +183,7 @@ class Snapshot:
             seen.add(key.casefold())
             self.files[key] = item
         self.remaining = 24 * MIB
+        self.modules = {}
         self.entries = sorted(
             (k for k in self.files if k.lower().endswith((".py", ".ipynb"))), key=priority
         )
@@ -214,12 +215,17 @@ class Snapshot:
             "candidates": 0,
         }
         found = []
+        scanned = {}
+        direct = set()
         for name in names[:400]:
             try:
                 units = units_from(
                     self.read(name, 2 * MIB if name.lower().endswith(".ipynb") else 512 * 1024), name
                 )
                 ops = readers(units)
+                scanned[name] = units
+                if "read_csv" in ops:
+                    direct.add(name)
                 info["inspected"] += 1
                 if ops and ops != ["read_csv"]:
                     info["other_readers"][name] = [op for op in ops if op != "read_csv"]
@@ -229,6 +235,44 @@ class Snapshot:
                         found.append((name, units))
             except (Problem, ValueError, UnicodeError, RecursionError, zipfile.BadZipFile):
                 info["unreadable"].append(name)
+        # Only follow explicit top-level sibling imports. No Python import,
+        # sys.path lookup, package initialization or recursive module loading.
+        for name, units in scanned.items():
+            if name.lower().endswith(".ipynb") or "import " not in units[0][1]:
+                continue
+            try:
+                tree = ast.parse(units[0][1])
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            deps = {}
+            for node in tree.body:
+                if (
+                    not isinstance(node, ast.ImportFrom)
+                    or not node.module
+                    or node.level > 1
+                    or "." in node.module
+                ):
+                    continue
+                sibling = str(PurePosixPath(name).with_name(node.module + ".py"))
+                if sibling == name or sibling not in self.files:
+                    continue
+                if entry and sibling not in scanned:
+                    try:
+                        helper = units_from(self.read(sibling, 512 * 1024), sibling)
+                        if "read_csv" in readers(helper):
+                            deps[node.module] = (sibling, helper)
+                    except (Problem, ValueError, UnicodeError, RecursionError, zipfile.BadZipFile):
+                        info["unreadable"].append(sibling)
+                elif sibling in direct:
+                    deps[node.module] = (sibling, scanned[sibling])
+            if deps:
+                self.modules[name] = deps
+                if not entry and name not in direct:
+                    info["candidates"] += 1
+                    if len(found) < limit:
+                        found.append((name, units))
+        if self.modules:
+            info["indirect"] = {k: [item[0] for item in v.values()] for k, v in self.modules.items()}
         info["unscanned"] = max(0, len(names) - 400)
         info["deferred"] = info["candidates"] - len(found)
         return info, found

@@ -69,9 +69,11 @@ def parser():
                 default=[],
                 help="Also stage this relative .py helper (repeatable).",
             )
+    from .regression import add_parsers
     from .repository import add_parser
 
     add_parser(sub)
+    add_parsers(sub)
     a = sub.add_parser("accept", help="Create a new contract from a verified run, never replace one.")
     a.add_argument("run", help="Path to a passed run under .framesprout/runs/.")
     a.add_argument("--json", action="store_true")
@@ -262,6 +264,10 @@ def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     root = Path.cwd().resolve()
+    if args.action in ("record", "pin", "verify"):
+        from .regression import command as regression_command
+
+        return regression_command(args, root)
     if args.action == "repo":
         from .repository import command
 

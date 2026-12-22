@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import json
@@ -12,12 +13,16 @@ from .analyze import Analyzer
 from .generate import accepts, save_samples, synthesize
 from .model import Problem, contained, dump, name_ok, require
 from .report import ai_handoff
+from .scenarios import csv_bytes
+from .semantics import LABELS
 from .snapshot import MIB, Snapshot
+from .snapshot_paths import SnapshotPaths
 
 
-def locate(snapshot, entry, table):
+def locate(snapshot, entry, table, paths=None):
     local = (PurePosixPath(entry).parent / table).as_posix()
-    matches = list(dict.fromkeys(k for k in (local, table) if k in snapshot.files))
+    locations = paths.lookups.get(table, (local, table)) if paths else (local, table)
+    matches = list(dict.fromkeys(k for k in locations if k in snapshot.files))
     if len(matches) > 1:
         return {"state": "ambiguous", "options": matches}
     if not matches:
@@ -59,20 +64,11 @@ def inspect_table(raw, src):
     return "present", raw, names
 
 
-def analyze_entry(units, name, hints):
-    walker = Analyzer(name, hints)
+def analyze_entry(units, name, hints, paths=None, shared=None):
+    walker = Analyzer(name, hints, paths=paths)
     walker.infer_shared = True
+    walker.shared = shared or {}
     return walker.run_units(units)
-
-
-def csv_bytes(src, fields):
-    f = io.StringIO(newline="")
-    w = csv.writer(f, delimiter=src.delimiter, lineterminator="\n")
-    order = src.order or sorted(fields)
-    if src.header:
-        w.writerow(order)
-    w.writerows(zip(*(fields[k] for k in order), strict=True))
-    return f.getvalue().encode(src.encoding)
 
 
 def align_keys(model, frames, available):
@@ -113,7 +109,7 @@ def align_keys(model, frames, available):
     return bool(updates)
 
 
-def execute(model, units, buffers, expect, folder, record, real):
+def execute(model, units, buffers, expect, folder, record, real, paths=None):
     try:
         from .replay import Replay, Unsupported, meta
     except ImportError:
@@ -121,10 +117,12 @@ def execute(model, units, buffers, expect, folder, record, real):
             status="needs_input", error="缺少 pandas，请安装 FrameSprout 的 runner 扩展后重试。"
         )
         return
-    vm = Replay(model, buffers)
+    vm = Replay(model, buffers, paths=paths, synthetic=not real)
+    record["learning"] = vm.learning.log
     record["trace"] = vm.trace
     record["merge_rows"] = vm.merges
     record["skipped_imports"] = vm.skips
+    record["omitted"] = vm.omitted
     try:
         vm.run(units)
         checks = []
@@ -164,6 +162,14 @@ def execute(model, units, buffers, expect, folder, record, real):
         if not real:
             if record["status"] == "replayed":
                 record["preview"] = vm.preview(expect[-1])
+                for num, predictions in enumerate(vm.learning.outputs, 1):
+                    path = folder / "model" / f"predictions-{num:02d}.csv"
+                    path.parent.mkdir(exist_ok=True)
+                    with path.open("x", encoding="utf-8", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow(["sample_row", "synthetic_prediction"])
+                        writer.writerows(enumerate(predictions, 1))
+                    record.setdefault("predictions", []).append(path.name)
             for name, raw in vm.outputs.items():
                 path = contained(folder / "outputs", name)
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +187,10 @@ def execute(model, units, buffers, expect, folder, record, real):
         )
     finally:
         record["reads"] = sorted(vm.reads)
+        if not real and record["status"] == "partial" and vm.last_table is not None:
+            record["partial_preview"] = vm.preview(None)
+        if vm.charts and not real:
+            record["charts"] = vm.charts
 
 
 def trusted_entry(snapshot, model, folder, record):
@@ -226,14 +236,116 @@ def trusted_entry(snapshot, model, folder, record):
         )
 
 
-def process(snapshot, name, units, options, folder, record):
+def schema_key(paths, src):
+    """Only share evidence for the same directory, lookup alternatives and CSV layout."""
+    return (paths.parent, paths.lookups[src.path], src.delimiter, src.encoding, src.header)
+
+
+def canonical_path(paths, key):
+    choices = paths.lookups[key]
+    return next((path for path in choices if path in paths.files), choices[0])
+
+
+def share_columns(prepared):
+    """Resolve compatible columns only for the same canonical CSV in this snapshot."""
+    groups = {}
+    for model, paths in prepared.values():
+        if model.blocked:
+            continue
+        for key, source in model.sources.items():
+            if source.header and not source.order and source.cols:
+                groups.setdefault(canonical_path(paths, key), []).append((model, source))
+    for name, items in groups.items():
+        if len(items) < 2:
+            continue
+        all_cols = {}
+        conflict = len({(s.encoding, s.delimiter) for _, s in items}) > 1
+        for _, source in items:
+            for field, col in source.cols.items():
+                old = all_cols.get(field)
+                if old and old.kind != col.kind and {old.kind, col.kind} != {"integer", "number"}:
+                    conflict = True
+                if not old or (old.kind == "number" and col.kind == "integer"):
+                    all_cols[field] = col
+        if conflict or len(all_cols) > 250:
+            for model, _ in items:
+                model.note(name, "共享表的字段或格式冲突，分开生成并等待复核。", blocking=False)
+            continue
+        for _model, source in items:
+            for field, c in all_cols.items():
+                if field not in source.cols:
+                    source.cols[field] = copy.deepcopy(c)
+                    source.cols[field].mark(name, "同一仓库路径下其他入口所需字段")
+
+
+def prepare_entries(snap, entries, options):
+    prepared = {}
+    candidates = {}
+    conflicts = set()
+    if len(entries) < 2 or options["mode"] == "trusted" or options.get("hints"):
+        return prepared, candidates
+    for name, units in entries:
+        paths = SnapshotPaths(name, snap.files, snap.modules.get(name))
+        try:
+            model = analyze_entry(units, name, {}, paths)
+        except (
+            Problem,
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            AttributeError,
+            OverflowError,
+            RecursionError,
+        ):
+            # The per-entry path will provide a diagnostic without blocking its neighbors.
+            continue
+        prepared[name] = (model, paths)
+        if model.blocked:
+            continue
+        for key, src in model.sources.items():
+            if not src.header or src.order or locate(snap, name, key, paths)["state"] != "missing":
+                continue
+            signature = schema_key(paths, src)
+            fields = candidates.setdefault(signature, {})
+            for field, c in src.cols.items():
+                kind = "" if any("fallback type" in ev["reason"] for ev in c.evidence) else c.kind
+                prior = fields.get(field)
+                if prior and kind and prior[0] and prior[0] != kind:
+                    if {kind, prior[0]} <= {"integer", "number"}:
+                        kind = "integer"
+                    else:
+                        conflicts.add(signature)
+                if not prior or kind:
+                    fields[field] = (kind, name)
+    share_columns(prepared)
+    return prepared, {k: v for k, v in candidates.items() if k not in conflicts and 0 < len(v) <= 250}
+
+
+def process(snapshot, name, units, options, folder, record, prepared, candidates, targets=None):
     hints = options.get("hints", {})
-    model = analyze_entry(units, name, hints)
+    if name in prepared:
+        model, paths = prepared[name]
+    else:
+        paths = (
+            None
+            if options["mode"] == "trusted"
+            else SnapshotPaths(name, snapshot.files, snapshot.modules.get(name))
+        )
+        model = analyze_entry(units, name, hints, paths)
+    shared = {}
     existing = {}
     headers = {}
     manifest = record["inputs"]
     for key, src in model.sources.items():
-        item = manifest[key] = locate(snapshot, name, key)
+        item = manifest[key] = locate(snapshot, name, key, paths)
+        if (
+            paths
+            and item["state"] == "missing"
+            and not src.cols
+            and schema_key(paths, src) in candidates
+        ):
+            shared[key] = candidates[schema_key(paths, src)]
         if item["state"] == "present":
             try:
                 state, raw, names = inspect_table(snapshot.read(item["path"], 2 * MIB), src)
@@ -244,13 +356,20 @@ def process(snapshot, name, units, options, folder, record):
                     headers[key] = {col: {"type": "string"} for col in names}
             except (UnicodeError, csv.Error, Problem):
                 item["state"] = "unusable"
-    if headers:
+    if headers or shared:
         model = analyze_entry(
-            units, name, {**hints, "columns": {**hints.get("columns", {}), **headers}}
+            units, name, {**hints, "columns": {**hints.get("columns", {}), **headers}}, paths, shared
         )
+    if headers:
         model.note(name, "只从已有表头取得列名，未指定的类型需复核。", blocking=False)
+    if paths:
+        for key, note in paths.notes.items():
+            model.note(key, note, blocking=False)
     for key, src in model.sources.items():
         manifest[key]["columns"] = {c: col.kind for c, col in src.cols.items()}
+        domains = {n: LABELS[col.domain] for n, col in src.cols.items() if col.domain}
+        if domains:
+            manifest[key]["domains"] = domains
     record.update(
         issues=model.issues,
         evidence=model.evidence(),
@@ -299,12 +418,16 @@ def process(snapshot, name, units, options, folder, record):
     if options["mode"] == "trusted":
         trusted_entry(snapshot, model, folder, record)
         return
+    if targets is not None:
+        from .audit import Target
+
+        targets.append(Target(model, units, paths, record["expect"]))
     record["aligned"] = align_keys(model, frames, existing)
     buffers = {**existing, **{k: csv_bytes(model.sources[k], v) for k, v in frames.items()}}
-    execute(model, units, buffers, record["expect"], folder, record, bool(existing))
+    execute(model, units, buffers, record["expect"], folder, record, bool(existing), paths)
 
 
-def evaluate(data, options, folder):
+def evaluate(data, options, folder, base_data=b""):
     snap = Snapshot(data)
     if options["mode"] == "trusted":
         require(
@@ -316,13 +439,15 @@ def evaluate(data, options, folder):
         )
     info, entries = snap.discover(options.get("entry"), options["limit"])
     report = {"snapshot_sha256": snap.digest, "commit": snap.commit, "inventory": info, "entries": []}
+    prepared, candidates = prepare_entries(snap, entries, options)
+    targets = [] if options.get("audit") and options["mode"] == "replay" else None
     for i, (name, units) in enumerate(entries, 1):
         sub = folder / f"case-{i:02d}"
         sub.mkdir()
         record = {"entry": name, "dir": sub.name, "status": "error", "inputs": {}, "generated": []}
         report["entries"].append(record)
         try:
-            process(snap, name, units, options, sub, record)
+            process(snap, name, units, options, sub, record, prepared, candidates, targets)
         except Problem as exc:
             record.update(status="needs_input", error=str(exc))
         except (
@@ -342,6 +467,18 @@ def evaluate(data, options, folder):
         dump(sub / "report.json", record)
         if record.get("schema"):
             ai_handoff(sub, record, record["schema"])
+    if targets is not None:
+        try:
+            from .audit import audit
+
+            report["audit"] = audit(snap, targets, options, folder, base_data)
+        except Exception as exc:
+            report["audit"] = {
+                "status": "unverified",
+                "reason": f"{type(exc).__name__} · 未能完成数值对照。",
+                "comparisons": [],
+                "findings": [],
+            }
     return report
 
 
@@ -351,7 +488,11 @@ def worker():
 
     opts = json.loads(sys.stdin.buffer.readline(1_000_001))
     try:
-        report = evaluate(sys.stdin.buffer.read(40 * MIB + 1), opts, Path.cwd())
+        base_size = opts.get("base_size", 0)
+        require(0 <= base_size <= 40 * MIB, "旧版快照大小无效。")
+        data = sys.stdin.buffer.read(40 * MIB + 1 + base_size)
+        split = len(data) - base_size
+        report = evaluate(data[:split], opts, Path.cwd(), data[split:])
     except Problem as exc:
         report = {"error": str(exc)}
     except Exception as exc:

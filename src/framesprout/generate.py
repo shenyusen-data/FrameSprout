@@ -13,6 +13,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from .model import Analysis, Column, Problem, Ref, contained, require
+from .semantics import example, in_domain
 
 COMPARE = {
     ">": operator.gt,
@@ -79,6 +80,10 @@ def boundaries(kind, rules):
 
 def candidate(kind, col, i, rng, is_key):
     name = col.name.lower()
+    if col.domain and not is_key and kind == col.kind:
+        value = example(col, i, rng)
+        if value is not None:
+            return value
     if kind == "date":
         return format_date(date(2025, 1, 1) + timedelta(days=i), col.fmt)
     if kind == "boolean":
@@ -133,6 +138,8 @@ def pool_for(cols: list[Column], rules, seed, rows, joined):
     yes = []
     no = []
     for x in dict.fromkeys(stream()):
+        if not set_cols and not joined and not in_domain(template, x):
+            continue
         (yes if all(accepts(x, r) for r in rules) else no).append(x)
     if not yes:
         raise Problem(
@@ -141,7 +148,11 @@ def pool_for(cols: list[Column], rules, seed, rows, joined):
     # Row 0 always satisfies all supported predicates, including across joins.
     # Mix in just enough controls to demonstrate filtering, without breaking that witness.
     if not rules:
-        return [yes[i % len(yes)] for i in range(rows)]
+        result = [yes[i % len(yes)] for i in range(rows)]
+        if template.domain == "binary" and not joined and not set_cols:
+            # Prevent artificial perfect prediction from alternating categorical columns.
+            rng.shuffle(result)
+        return result
     result = []
     for i in range(rows):
         if no and (i % 4 == 1 or (rows == 2 and i == 1)):

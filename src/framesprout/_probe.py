@@ -7,6 +7,7 @@ inside the explicitly trusted interpreter.
 import builtins
 import functools
 import json
+import runpy
 from pathlib import Path
 
 import pandas as pd
@@ -63,12 +64,20 @@ def describe(obj):
     return {"rows": len(obj), "columns": [str(c) for c in columns][:500]}
 
 
-def finish(namespace, names, dest):
+def finish(namespace, names, dest, capture=None):
     data = {}
     for name in names:
         obj = (DISPLAY[-1] if DISPLAY else None) if name == "@display" else namespace.get(name)
         data[name] = describe(obj)
     result = {"variables": data, "reads": sorted(READS), "merge_rows": JOINS}
+    if capture is not None:
+        freeze = runpy.run_path(str(Path(__file__).with_name("values.py")))["freeze"]
+        tables = {}
+        for name in names:
+            obj = (DISPLAY[-1] if DISPLAY else None) if name == "@display" else namespace.get(name)
+            if isinstance(obj, OBJECTS):
+                tables[name] = freeze(obj, **capture)
+        result["tables"] = tables
     with Path(dest).open("x", encoding="utf-8") as f:
         json.dump(result, f)
 

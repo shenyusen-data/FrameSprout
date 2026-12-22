@@ -18,6 +18,15 @@ class Problem(Exception):
     """Expected failure with a user-safe diagnosis."""
 
 
+class Unsupported(Exception):
+    """The entry would require behavior outside the finite operation set."""
+
+
+def allow(condition, message="此语句不在可回放的数据操作范围内。"):
+    if not condition:
+        raise Unsupported(message)
+
+
 def require(condition: Any, message: str):
     if not condition:
         raise Problem(message)
@@ -110,6 +119,9 @@ class Column:
     values: list = field(default_factory=list)
     fixed: bool = False
     role: str = ""
+    domain: str = ""
+    separator: str = ""
+    parts: int = 2
 
     def mark(self, at, why, kind=""):
         item = {"at": at, "reason": why}

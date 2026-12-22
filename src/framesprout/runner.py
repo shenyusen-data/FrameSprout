@@ -159,7 +159,9 @@ def verify(observed, model, expect, work):
     return checks
 
 
-def run(root: Path, folder: Path, model: Analysis, expect, timeout: int, include: list[str]):
+def run(
+    root: Path, folder: Path, model: Analysis, expect, timeout: int, include: list[str], *, capture=None
+):
     work = folder / "project"
     work.mkdir()
     for key in dict.fromkeys([model.entry, *include]):
@@ -181,6 +183,8 @@ def run(root: Path, folder: Path, model: Analysis, expect, timeout: int, include
         "timeout": timeout,
         "names": [r["variable"] for r in expect if "variable" in r],
     }
+    if capture is not None:
+        job["capture"] = capture
     dump(folder / "job.json", job)
     env = environment(folder / "runtime")
     worker = Path(__file__).with_name("_worker.py").resolve()
@@ -213,7 +217,26 @@ def run(root: Path, folder: Path, model: Analysis, expect, timeout: int, include
         return {"passed": False, "elapsed_s": duration, "return_code": proc.returncode, **error}
     obs = load(folder / "observed.json", 4_000_000)
     checks = verify(obs, model, expect, work)
+    values = {}
+    if capture is not None and all(c["passed"] for c in checks):
+        import io
+
+        import pandas as pd
+
+        from .values import freeze
+
+        for rule in expect:
+            if "file" in rule:
+                path = contained(work, rule["file"])
+                require(path.stat().st_size <= 2_000_000, "Result CSV exceeds the snapshot limit.")
+                values["file:" + rule["file"]] = freeze(
+                    pd.read_csv(io.BytesIO(path.read_bytes()), nrows=2001), **capture
+                )
+            else:
+                name = rule["variable"]
+                values["variable:" + name] = obs["tables"][name]
     return {
+        **({"tables": values} if capture is not None else {}),
         "passed": all(c["passed"] for c in checks),
         "elapsed_s": duration,
         "checks": checks,

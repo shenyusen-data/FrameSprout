@@ -7,7 +7,10 @@ import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .forms import column_selection
 from .model import Analysis, Column, Problem, Ref, Source, load, name_ok, relpath, require, scalar
+from .semantics import infer_domains
+from .snapshot_paths import SnapshotFile, join_path
 
 UNKNOWN = object()
 OPS = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
@@ -31,6 +34,7 @@ class Series:
     raw: bool = True
     name: str = ""
     grouped: bool = False
+    text: bool = False
 
 
 @dataclass
@@ -44,9 +48,12 @@ class Frame:
     columns: dict[str, Ref | None] = field(default_factory=dict)
     sealed: bool = False
     grouped: list[str] = field(default_factory=list)
+    stacked: bool = False
 
     def clone(self):
-        return Frame(self.sources.copy(), self.columns.copy(), self.sealed, self.grouped.copy())
+        return Frame(
+            self.sources.copy(), self.columns.copy(), self.sealed, self.grouped.copy(), self.stacked
+        )
 
 
 def strings(value):
@@ -85,10 +92,14 @@ def read_units(path: Path):
 
 
 class Analyzer:
-    def __init__(self, entry: str, hints: dict):
+    def __init__(self, entry: str, hints: dict, *, paths=None):
+        self.paths = paths
         self.model = Analysis(entry, hints=hints)
-        self.env = {"__file__": entry}
+        self.env = {"__file__": SnapshotFile(entry) if paths else entry}
+        self.shared = {}
         self.pandas = set()
+        self.numpy = set()
+        self.splitters = set()
         self.imports = {}
         self.at = ""
         self.cell = ""
@@ -98,10 +109,13 @@ class Analyzer:
         self.used_paths = set()
         self.implicit = []
         self.infer_shared = False
+        self.local_modules = {}
+        self.providers = {}
+        self.location = entry
 
     def place(self, node):
         line = getattr(node, "lineno", 1)
-        return f"{self.model.entry}:{self.cell + ':' if self.cell else ''}{line}"
+        return f"{self.location}:{self.cell + ':' if self.cell else ''}{line}"
 
     def warn(self, node, msg, block=True):
         self.model.note(self.place(node), msg, blocking=block)
@@ -125,6 +139,15 @@ class Analyzer:
                 node, f"Column {name!r} is absent from the projected columns. Check the projection."
             )
             return None
+        if frame.stacked:
+            refs = []
+            for k in frame.sources:
+                src = self.model.sources[k]
+                if not src.order or name in src.cols:
+                    refs.append(self.column(src, name, self.place(node), "stacked input: " + why, kind))
+            if refs:
+                frame.columns[name] = refs[0]
+                return refs[0]
         owners = [k for k in frame.sources if name in self.model.sources[k].cols]
         if not owners:
             owners = [k for k in frame.sources if not self.model.sources[k].order]
@@ -159,7 +182,7 @@ class Analyzer:
                 )
                 return UNKNOWN
             self.used_paths.add(location)
-        key = relpath(str(path), (".csv",))
+        key = self.paths.csv(path) if self.paths else relpath(str(path), (".csv",))
         if key in m.outputs:
             return Frame([], {}, True)
         require(len(m.sources) < 64 or key in m.sources, "At most 64 inputs are supported.")
@@ -170,10 +193,10 @@ class Analyzer:
         )
         require(
             isinstance(enc, str)
-            and enc.lower() in ("utf-8", "utf-8-sig", "utf8", "gbk", "gb18030", "latin-1"),
+            and enc.lower() in ("utf-8", "utf-8-sig", "utf8", "gbk", "gb18030", "latin-1", "latin1"),
             "Unsupported CSV encoding.",
         )
-        enc = enc.lower()
+        enc = enc.lower().replace("latin1", "latin-1")
         header = kwargs.get("header", "infer")
         provided = strings(kwargs.get("names"))
         require(header in ("infer", 0, None), "Multi-row headers are not supported.")
@@ -320,6 +343,7 @@ class Analyzer:
             self.warn(
                 node,
                 "Cannot synthesize this predicate. Use a direct column compared to literal values.",
+                not self.paths,
             )
             return Mask([])
         r = ser.refs[0]
@@ -343,11 +367,44 @@ class Analyzer:
         loc = isinstance(left, ast.Attribute) and left.attr in ("loc", "iloc")
         if loc:
             require(
-                left.attr != "iloc", "Positional iloc cannot identify input columns. Use named columns."
+                self.paths or left.attr != "iloc",
+                "Positional iloc cannot identify input columns. Use named columns.",
             )
             left = left.value
         obj = self.value(left)
         sub = self.value(node.slice)
+        if loc and node.value.attr == "iloc":
+            if isinstance(obj, Series):
+                return (
+                    Series(obj.refs.copy(), False, obj.name)
+                    if isinstance(node.slice, (ast.Slice, ast.List))
+                    else UNKNOWN
+                )
+            if not isinstance(obj, Frame):
+                return UNKNOWN
+            if not isinstance(node.slice, ast.Tuple):
+                return obj.clone()
+            require(len(node.slice.elts) == 2, "Expected iloc[row, column].")
+            idx = node.slice.elts[1]
+            if isinstance(idx, ast.Slice) and not any((idx.lower, idx.upper, idx.step)):
+                return obj.clone()
+            names = list(obj.columns)
+            if not obj.sealed:
+                self.warn(node, "iloc 选列依赖文件列序，请用显式列名或 names= 确认顺序。", False)
+                return Series([], False) if type(sub[1]) is int else obj.clone()
+            selector = sub[1]
+            if isinstance(idx, ast.Slice):
+                parts = [self.value(k) if k else None for k in (idx.lower, idx.upper, idx.step)]
+                if all(k is None or type(k) is int for k in parts):
+                    selector = slice(*parts)
+                else:
+                    return obj.clone()
+            if type(selector) is int or isinstance(selector, slice):
+                sub = [sub[0], names[selector]]
+            elif isinstance(selector, list) and all(type(k) is int for k in selector):
+                sub = [sub[0], [names[k] for k in selector]]
+            else:
+                return obj.clone()
         if not isinstance(obj, Frame):
             if isinstance(obj, (dict, list)) and isinstance(sub, (int, str)):
                 try:
@@ -359,6 +416,8 @@ class Analyzer:
             rows, sub = sub
             if isinstance(rows, Mask):
                 self.model.filters.extend(rows.atoms)
+            if self.paths and isinstance(node.slice.elts[1], ast.Slice) and sub is UNKNOWN:
+                return obj.clone()
         if isinstance(sub, Mask):
             self.model.filters.extend(sub.atoms)
             return obj.clone()
@@ -370,7 +429,7 @@ class Analyzer:
             return Frame(obj.sources.copy(), refs, True, obj.grouped.copy())
         if isinstance(node.slice, ast.Slice):
             return obj.clone()
-        self.warn(node, "Dynamic selection. Supply static columns or a literal filter.")
+        self.warn(node, "Dynamic selection. Supply static columns or a literal filter.", not self.paths)
         return obj.clone()
 
     def frame_call(self, node, x, method, args, kw):
@@ -395,7 +454,7 @@ class Analyzer:
             if p is UNKNOWN and not args and "path_or_buf" not in kw:
                 return UNKNOWN
             require(isinstance(p, (str, PurePosixPath)), "Use a fixed relative path for CSV output.")
-            file = relpath(str(p), (".csv",))
+            file = self.paths.csv(p, reading=False) if self.paths else relpath(str(p), (".csv",))
             require(
                 file not in self.model.sources,
                 "An output would replace an input. Choose a new output path.",
@@ -487,6 +546,7 @@ class Analyzer:
             "sort_values",
             "set_index",
             "drop_duplicates",
+            "duplicated",
             "dropna",
             "pivot",
             "pivot_table",
@@ -517,7 +577,9 @@ class Analyzer:
             return x.clone()
         if method in ("query", "eval", "apply", "join", "pipe", "filter", "melt"):
             self.warn(
-                node, f"Unsupported DataFrame.{method} transform. Use explicit selection or merge keys."
+                node,
+                f"Unsupported DataFrame.{method} transform. Use explicit selection or merge keys.",
+                not self.paths,
             )
         return UNKNOWN
 
@@ -540,6 +602,37 @@ class Analyzer:
         if pdcall and method == "read_csv":
             require(len(args) <= 1 and None not in kw, "Use explicit CSV keyword arguments.")
             return self.source(node, get(0, "filepath_or_buffer"), kw)
+        if (
+            self.paths
+            and fname in self.splitters
+            and len(args) == 2
+            and isinstance(first, Frame)
+            and isinstance(args[1], Series)
+        ):
+            return [first.clone(), first.clone(), args[1], args[1]]
+        if (
+            self.paths
+            and pdcall
+            and method == "DataFrame"
+            and isinstance(first, dict)
+            and all(name_ok(k) for k in first)
+        ):
+            return Frame([], dict.fromkeys(first), True)
+        if (
+            self.paths
+            and pdcall
+            and method == "concat"
+            and isinstance(first, list)
+            and first
+            and all(isinstance(t, Frame) for t in first)
+            and kw.get("axis", 0) == 0
+        ):
+            sources = list(dict.fromkeys(k for t in first for k in t.sources))
+            return Frame(sources, stacked=True)
+        if self.paths and pdcall and method == "get_dummies" and isinstance(first, Frame):
+            for name in strings(kw.get("columns")):
+                self.resolve(first, name, node, "dummy variable")
+            return first.clone()
         if pdcall and method == "merge":
             if len(args) > 3:
                 kw["on"] = args[3]
@@ -563,9 +656,11 @@ class Analyzer:
             return UNKNOWN
         if fname in ("Path.cwd", "pathlib.Path.cwd"):
             return PurePosixPath(".")
-        if fname in ("Path", "pathlib.Path", "os.path.join", "os.path.dirname"):
+        if fname in ("Path", "pathlib.Path", "os.path.join", "os.path.dirname") or (
+            self.paths and fname == "os.path.abspath"
+        ):
             if all(isinstance(a, (str, PurePosixPath)) for a in args):
-                path = PurePosixPath(*args)
+                path = join_path(args)
                 return path.parent if fname == "os.path.dirname" else path
         if isinstance(obj, PurePosixPath):
             if method in ("resolve", "absolute"):
@@ -580,6 +675,28 @@ class Analyzer:
         if isinstance(obj, Frame):
             return self.frame_call(node, obj, method, args, kw)
         if isinstance(obj, Series):
+            if (
+                self.paths
+                and method in ("split", "rsplit")
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "str"
+            ):
+                delim = get(0, "pat", " ")
+                if delim is None:
+                    delim = " "
+                limit = kw.get("n", -1)
+                if (
+                    isinstance(delim, str)
+                    and 1 <= len(delim) <= 10
+                    and not any(ord(ch) < 32 for ch in delim)
+                    and type(limit) is int
+                ):
+                    for ref in obj.refs:
+                        col = self.model.column(ref)
+                        if not col.fixed and not col.separator:
+                            col.separator = delim
+                            col.parts = limit + 1 if 1 <= limit <= 7 else 2
+                return Series(obj.refs.copy(), False, obj.name)
             if method == "isin":
                 return self.mask(obj, "in", first if isinstance(first, list) else [], node)
             if method == "between":
@@ -602,6 +719,9 @@ class Analyzer:
                 return obj
             if method == "to_csv":
                 return self.frame_call(node, Frame([]), method, args, kw)
+            if self.paths and method in ("quantile", "clip"):
+                self.tag(obj, node, method, "number")
+                return UNKNOWN if method == "quantile" else Series(obj.refs.copy(), False, obj.name)
             if method in (
                 "sum",
                 "mean",
@@ -625,7 +745,12 @@ class Analyzer:
                 )
                 return Mask([])
             return Series(obj.refs.copy(), False, obj.name, obj.grouped)
-        fn = self.env.get(fname)
+        if fname in self.providers:
+            child, target = self.providers[fname]
+            return child.invoke(child.env.get(target), args, get)
+        return self.invoke(self.env.get(fname), args, get)
+
+    def invoke(self, fn, args, get):
         if isinstance(fn, ast.FunctionDef):
             require(
                 fn.name not in self.stack and len(self.stack) < 5,
@@ -663,7 +788,19 @@ class Analyzer:
             return self.call(node)
         if isinstance(node, ast.Subscript):
             return self.subscript(node)
+        if self.paths and column_selection(node):
+            # The prefix-filtered names are resolved from actual columns by replay.
+            # Keep the fixed portion of a list expression as source evidence.
+            self.warn(node, "按前缀或后缀筛选的动态列将在回放时从表头确认。", False)
+            return []
         if isinstance(node, ast.Attribute):
+            if (
+                self.paths
+                and isinstance(node.value, ast.Name)
+                and node.value.id in self.numpy
+                and node.attr in TYPES
+            ):
+                return node.attr
             obj = self.value(node.value)
             if isinstance(obj, PurePosixPath) and node.attr == "parent":
                 return obj.parent
@@ -759,12 +896,16 @@ class Analyzer:
             if isinstance(a, Series) or isinstance(b, Series):
                 kind = (
                     "string"
-                    if isinstance(node.op, ast.Add) and (isinstance(a, str) or isinstance(b, str))
+                    if isinstance(node.op, ast.Add)
+                    and any(
+                        isinstance(v, str) or (self.paths and isinstance(v, Series) and v.text)
+                        for v in (a, b)
+                    )
                     else "number"
                 )
                 for ser in (a, b):
                     self.tag(ser, node, "arithmetic", kind)
-                return Series([], False)
+                return Series([], False, text=kind == "string")
         return UNKNOWN
 
     def assign(self, target, what, node):
@@ -775,7 +916,13 @@ class Analyzer:
         elif isinstance(target, ast.Subscript):
             key = target.slice
             obj = target.value
-            if isinstance(obj, ast.Attribute) and obj.attr == "loc" and isinstance(key, ast.Tuple):
+            if (
+                isinstance(obj, ast.Attribute)
+                and obj.attr in ("loc", "iloc")
+                and isinstance(key, ast.Tuple)
+            ):
+                if self.paths:
+                    self.value(key.elts[0])
                 obj = obj.value
                 key = key.elts[-1]
             base = self.value(obj)
@@ -790,13 +937,75 @@ class Analyzer:
             for name, v in zip(target.elts, what, strict=True):
                 self.assign(name, v, node)
 
+    def path_guard(self, test):
+        """Recognize only a snapshot membership test. Never consult os.path on the host."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            result = self.path_guard(test.operand)
+            return not result if type(result) is bool else UNKNOWN
+        if not isinstance(test, ast.Call) or test.keywords:
+            return UNKNOWN
+        fn = dotted(test.func)
+        if fn in ("os.path.exists", "os.path.isfile", "os.path.isdir") and len(test.args) == 1:
+            raw = self.value(test.args[0])
+        elif (
+            isinstance(test.func, ast.Attribute)
+            and test.func.attr in ("exists", "is_file", "is_dir")
+            and not test.args
+        ):
+            raw = self.value(test.func.value)
+            if not isinstance(raw, PurePosixPath):
+                return UNKNOWN
+        else:
+            return UNKNOWN
+        if isinstance(raw, (str, PurePosixPath)):
+            return self.paths.exists(raw, kind=test.func.attr.replace("is_", "is"))
+        return UNKNOWN
+
     def statements(self, body):
         for s in body:
             try:
-                if isinstance(s, ast.Import):
+                if (
+                    isinstance(s, ast.ImportFrom)
+                    and self.paths
+                    and self.location == self.model.entry
+                    and s.module in self.paths.modules
+                ):
+                    if s.module not in self.local_modules:
+                        path, units = self.paths.modules[s.module]
+                        child = Analyzer(path, self.model.hints, paths=self.paths)
+                        child.model = self.model
+                        child.infer_shared = self.infer_shared
+                        child.used_paths = self.used_paths
+                        child.used_joins = self.used_joins
+                        child.implicit = self.implicit
+                        previous = self.model.result
+                        child.statements(ast.parse(units[0][1]).body)
+                        self.model.result = previous
+                        self.local_modules[s.module] = child
+                    child = self.local_modules[s.module]
+                    for a in s.names:
+                        alias = a.asname or a.name
+                        item = child.env.get(a.name)
+                        if isinstance(item, ast.FunctionDef):
+                            self.providers[alias] = (child, a.name)
+                        elif isinstance(item, (Frame, Series)):
+                            self.env[alias] = item
+                        else:
+                            self.warn(s, "Cannot infer this sibling import.")
+                elif isinstance(s, ast.Import):
                     for a in s.names:
                         if a.name == "pandas":
                             self.pandas.add(a.asname or "pandas")
+                        elif a.name == "numpy":
+                            self.numpy.add(a.asname or "numpy")
+                elif (
+                    self.paths
+                    and isinstance(s, ast.ImportFrom)
+                    and s.module == "sklearn.model_selection"
+                ):
+                    for a in s.names:
+                        if a.name == "train_test_split":
+                            self.splitters.add(a.asname or a.name)
                 elif isinstance(s, ast.ImportFrom) and s.module == "pandas":
                     for a in s.names:
                         self.imports[a.asname or a.name] = a.name
@@ -827,13 +1036,48 @@ class Analyzer:
                     and isinstance(s.test.comparators[0], ast.Constant)
                     and s.test.comparators[0].value == "__main__"
                 ):
-                    self.statements(s.body)
+                    self.statements(s.body if self.location == self.model.entry else s.orelse)
+                elif (
+                    self.paths
+                    and isinstance(s, ast.If)
+                    and type(choice := self.path_guard(s.test)) is bool
+                ):
+                    previous = self.paths.guards.setdefault(self.place(s), choice)
+                    require(previous == choice, "同一处路径判断有不同结果，需手动复核。")
+                    self.warn(s, "按原始仓库快照选择路径分支，未查询主机。", False)
+                    self.statements(s.body if choice else s.orelse)
+                elif (
+                    self.paths
+                    and isinstance(s, ast.For)
+                    and isinstance(s.target, ast.Name)
+                    and not s.orelse
+                ):
+                    values = self.value(s.iter)
+                    if (
+                        isinstance(values, list)
+                        and len(values) <= 32
+                        and all(isinstance(v, str) for v in values)
+                    ):
+                        if any(
+                            isinstance(n, (ast.For, ast.While, ast.Return, ast.Continue, ast.Break))
+                            for line in s.body
+                            for n in ast.walk(line)
+                        ):
+                            self.warn(s, "未推断嵌套循环或跳转中的字段，回放将在此处停止。", False)
+                            continue
+                        for val in values:
+                            self.env[s.target.id] = val
+                            self.statements(s.body)
+                    else:
+                        self.warn(s, "只分析最多 32 个静态字段名的循环。", False)
                 elif any(
                     isinstance(child, ast.Call)
                     and dotted(child.func).split(".")[-1] in ("read_csv", "merge", "to_csv")
                     for child in ast.walk(s)
                 ):
-                    self.warn(s, "A data operation occurs inside unsupported control flow.")
+                    self.warn(
+                        s, "A data operation occurs inside unsupported control flow.", not self.paths
+                    )
             except Problem as exc:
                 self.warn(s, str(exc))
             except (
@@ -856,7 +1100,19 @@ class Analyzer:
         for cell, source in units:
             self.cell = cell
             if cell and any(line.lstrip().startswith(("%", "!", "?")) for line in source.splitlines()):
-                m.note(cell, "Magic or shell syntax is outside the supported Python subset.")
+                magic = [
+                    line.lstrip()
+                    for line in source.splitlines()
+                    if line.lstrip().startswith(("%", "!", "?"))
+                ]
+                setup = self.paths and all(
+                    t.startswith(("!pip install ", "%pip install ", "%matplotlib ")) for t in magic
+                )
+                m.note(
+                    cell,
+                    "Magic or shell syntax is outside the supported Python subset.",
+                    blocking=not setup,
+                )
                 continue
             try:
                 tree = ast.parse(source)
@@ -877,6 +1133,12 @@ class Analyzer:
         if len(self.used_joins) != len(m.hints.get("joins", [])):
             m.note(m.entry, "Unused implicit join hint. Check the left and right source paths.")
         for src in m.sources.values():
+            if not src.cols and src.path in self.shared:
+                for field_name, (kind, where) in self.shared[src.path].items():
+                    self.column(src, field_name, where, "同目录入口引用相同的缺失 CSV（推断）", kind)
+                m.note(src.path, "从同目录其他入口推断列名与类型，仅用于模拟，请复核。", blocking=False)
+            if self.paths:
+                infer_domains(src)
             if not src.cols:
                 m.note(src.path, "No column names found. Add them under hints.columns.")
             if src.order and set(src.order) != set(src.cols):

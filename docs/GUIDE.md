@@ -1,6 +1,6 @@
 # 在自己的仓库里使用 FrameSprout
 
-[项目首页](../README.md) · [English](../README.en.md) · [离线演示](demo.html) · [示例验收报告](example-report.html)
+[项目首页](../README.md) · [English](../README.en.md) · [本地数值回归指南](REGRESSION.md) · [离线演示](demo.html) · [示例验收报告](example-report.html)
 
 直接用浏览器打开源码包中的 `docs/demo.html` 就能试算。它使用一次真实验收生成的订单和用户样本，试算时固定这两张表，在浏览器中重新筛选、关联、汇总。修改 Python 门槛后再运行 CLI 会按新规则重新生成样本，两种操作的结果可能不同。
 
@@ -9,7 +9,7 @@
 项目支持 Python 3.11 以上版本，建议在独立环境中安装。下载了本地 Wheel 时，在它所在的目录运行
 
 ```sh
-python -m pip install "./framesprout-0.1.0-py3-none-any.whl[notebook]"
+python -m pip install "./framesprout-0.4.0-py3-none-any.whl[notebook]"
 framesprout --version
 ```
 
@@ -30,6 +30,7 @@ framesprout --version
 | `--frozen` | 要求当前目录已有 `framesprout.json`。即使省略该标志，已有基线也会生效。 |
 | `--draft` | 暂时不使用已有基线。明确给出入口和需要保留的参数。 |
 | `accept` | 使用本次成功运行的目录新建基线。已有基线不会因该命令被覆盖。 |
+| `record`、`pin`、`verify` | v0.4.0 的完整小输出数值回归流程，分别用于准备候选、人工确认保存、复测。需要显式 `--trusted`，详见[回归指南](REGRESSION.md)。 |
 
 ## 看懂结果
 
@@ -88,7 +89,7 @@ framesprout check main.py --trusted --draft --hints reviewed.json
 ## 使用边界
 
 - 输入限仓库内相对路径的普通 CSV。支持逗号、分号、制表符或竖线分隔，常用 UTF-8、GBK、GB18030、Latin-1 编码。无表头时写明 `names`。入口脚本上限 2 MB，Notebook 上限 20 MB。最多 64 份输入，每份 250 列，样本合计不超过 100 万个单元格。
-- 适用直接比较、`isin`、`between`、部分同列或条件、简单与条件、`groupby`、`merge` 等。对同一输入的多个筛选按共同约束处理。互斥分支、复杂控制流、任意函数、`query`、`iloc`、跨模块数据流和魔法命令可能无法分析。遇到不支持的代码时，建议另写一个短小的演示入口。
+- 适用直接比较、`isin`、`between`、部分同列或条件、简单与条件、`groupby`、`merge` 等。对同一输入的多个筛选按共同约束处理。互斥分支、复杂控制流、任意函数、`query`、`iloc`、复杂跨模块数据流和魔法命令可能无法分析。仓库模式可有限解析顶层同目录模块导入，详见[仓库模式说明](REPOSITORY.md)。遇到不支持的代码时，建议另写一个短小的演示入口。
 - 静态分析可能遗漏操作。通过不会认证模型质量、真实分布、主键唯一性或业务结果。数据文件可能包含来自代码和配置的字面值，使用电子表格打开前请自行检查。
 - `check` 会调用独立 Python 进程，Notebook 使用新内核。工作副本只预先放入声明的文件，环境变量经过筛选。运行的代码仍有主机权限，并可能执行网络和文件操作。超时控制不能约束任意代码。请勿在不受信任的代码上使用 `--trusted`。
 - `accept` 会检查提议、入口和辅助文件的摘要是否变化，以减少误用旧运行结果的风险。不能防止人为伪造本地运行记录。源码、配置和运行目录都应来自可信位置。
@@ -98,6 +99,8 @@ framesprout check main.py --trusted --draft --hints reviewed.json
 [模板](framesprout.yml) 放在文档目录，默认不会运行。要将工具带入自己的仓库，先将经过审阅的 FrameSprout 源码放在 `tools/framesprout/`，使 `tools/framesprout/pyproject.toml` 存在。在仓库根目录成功建立并复核 `framesprout.json`，再按项目需求补充依赖安装步骤。
 
 模板中检查命令为 `framesprout check --trusted --frozen`。只针对受信任的 `main` 分支，使用只读仓库权限，检出后不保留凭证。确认分支、代码和依赖来源可信后，仓库维护者可自行将模板放到 `.github/workflows/framesprout.yml`。不要把它改成执行陌生贡献者提交的代码。运行报告不自动上传。
+
+完整小输出回归的可选模板见 [regression.yml](regression.yml)，使用 `framesprout verify --trusted`，说明见[本地数值回归指南](REGRESSION.md)。两份模板默认都只存放在文档目录，未启用远程工作流。
 
 ## 开发与测试
 

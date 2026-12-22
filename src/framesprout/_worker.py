@@ -21,7 +21,9 @@ def notebook(job, probe, out):
         (n, "".join(c["source"])) for n, c in enumerate(raw["cells"], 1) if c.get("cell_type") == "code"
     ]
     start = f"_framesprout = __import__('runpy').run_path({str(probe)!r})\n_framesprout['install']()"
-    finish = f"_framesprout['finish'](globals(), {job['names']!r}, {str(out)!r})"
+    finish = (
+        f"_framesprout['finish'](globals(), {job['names']!r}, {str(out)!r}, {job.get('capture')!r})"
+    )
     doc = nbformat.v4.new_notebook(
         cells=[
             nbformat.v4.new_code_cell(start),
@@ -73,7 +75,7 @@ def script(job, probe, out):
     sys.path[:0] = list(dict.fromkeys([str(path.parent), str(Path.cwd())]))
     sys.argv = [job["entry"]]
     namespace = runpy.run_path(str(path), run_name="__main__")
-    state["finish"](namespace, job["names"], out)
+    state["finish"](namespace, job["names"], out, job.get("capture"))
 
 
 def main():

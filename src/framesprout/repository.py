@@ -31,6 +31,12 @@ def add_parser(sub):
     p.add_argument("address", nargs="?", help="Public GitHub repository URL or owner/name.")
     p.add_argument("--archive", help="Use a local repository ZIP instead of the network.")
     p.add_argument("--ref", help="Branch, tag or commit. Defaults to HEAD.")
+    history = p.add_mutually_exclusive_group()
+    history.add_argument("--base-ref", help="Compare the same GitHub repository at this earlier ref.")
+    history.add_argument("--base-archive", help="Compare with a second, older local ZIP.")
+    history.add_argument(
+        "--no-history", action="store_true", help="Skip automatic GitHub history lookup."
+    )
     p.add_argument("--entry", help="Select one repository-relative script or notebook.")
     p.add_argument("--limit", type=int, default=8, help="Maximum entries to try (1-20).")
     p.add_argument("--rows", type=int, default=30)
@@ -71,7 +77,9 @@ def monitor(proc, stop, exceeded):
         return
 
 
-def isolated(data, options, folder):
+def isolated(data, options, folder, base_data=b""):
+    if base_data:
+        options = {**options, "base_size": len(base_data)}
     payload = json.dumps(options, ensure_ascii=False).encode("utf8") + b"\n"
     require(len(payload) <= 1_000_000, "配置文件过大。")
     command = [
@@ -99,9 +107,9 @@ def isolated(data, options, folder):
     watcher = threading.Thread(target=monitor, args=(proc, stop, exceeded), daemon=True)
     watcher.start()
     try:
-        proc.communicate(payload + data, timeout=90)
+        proc.communicate(payload + data + base_data, timeout=120 if options.get("audit") else 90)
     except subprocess.TimeoutExpired as exc:
-        raise Problem("分析超过 90 秒，请用 --entry 缩小范围。") from exc
+        raise Problem("分析超时，请用 --entry 缩小范围或加 --no-history 跳过历史。") from exc
     finally:
         stop.set()
         if proc.poll() is None:
@@ -139,6 +147,20 @@ def summarize(result):
     return "needs_input", 2
 
 
+def archive_bytes(root, filename):
+    p = Path(filename)
+    if not p.is_absolute():
+        p = root / p
+    require(
+        p.suffix.lower() == ".zip" and p.is_file() and 0 < p.stat().st_size <= MAX_BYTES,
+        "请选择本地仓库 ZIP（最大 40 MiB）。",
+    )
+    with p.open("rb") as src:
+        data = src.read(MAX_BYTES + 1)
+    require(0 < len(data) <= MAX_BYTES, "ZIP 大小无效。")
+    return data
+
+
 def run_repository(args, root, progress=lambda text: None):
     from .cli import run_dir
 
@@ -159,6 +181,13 @@ def run_repository(args, root, progress=lambda text: None):
             "请提供一个 GitHub 仓库地址，或用 --archive 选择 ZIP。",
         )
         require(not args.hints or args.entry, "使用 --hints 时请同时指定 --entry。")
+        require(
+            not (args.base_archive or args.base_ref) or args.mode == "replay",
+            "版本对照仅用于受限回放。",
+        )
+        require(not args.base_ref or args.address, "--base-ref 需要 GitHub 仓库地址。")
+        require(not args.base_archive or args.archive, "--base-archive 需要当前的 --archive。")
+        base_data = b""
         options = {
             "mode": args.mode,
             "entry": args.entry,
@@ -166,6 +195,7 @@ def run_repository(args, root, progress=lambda text: None):
             "rows": positive(args.rows, "rows", 1000),
             "seed": positive(args.seed, "seed", 2**32 - 1, 0),
             "synthetic": args.synthetic,
+            "audit": args.mode == "replay",
         }
         if args.mode == "trusted":
             require(
@@ -178,25 +208,27 @@ def run_repository(args, root, progress=lambda text: None):
             options["hints"] = validate_hints(load(contained(root, args.hints)))
         if args.archive:
             require(not args.ref, "本地 ZIP 无需 --ref。")
-            p = Path(args.archive)
-            if not p.is_absolute():
-                p = root / p
-            require(
-                p.suffix.lower() == ".zip" and p.is_file() and p.stat().st_size <= MAX_BYTES,
-                "请选择本地仓库 ZIP（最大 40 MiB）。",
-            )
             progress("正在检查本地 ZIP")
             result["repo"] = "本地 ZIP"
-            data = p.read_bytes()
+            data = archive_bytes(root, args.archive)
+            if args.base_archive:
+                base_data = archive_bytes(root, args.base_archive)
         else:
             repo, url = github_url(args.address, args.ref)
             result["repo"] = repo
+            base_url = github_url(args.address, args.base_ref)[1] if args.base_ref else None
             progress(f"正在下载 {repo} 的公开快照")
             data = download(url)
+            if base_url:
+                progress("正在下载指定的对照版本")
+                base_data = download(base_url)
+                options["base_ref"] = args.base_ref
+            elif args.mode == "replay" and not args.no_history:
+                options["history_repo"] = repo
         folder = run_dir(root)
         result["run"] = folder.relative_to(root).as_posix()
         progress("正在查找脚本和 Notebook、检查输入并处理示例")
-        result.update(isolated(data, options, folder))
+        result.update(isolated(data, options, folder, base_data))
         result["status"], code = summarize(result)
     except (Problem, OSError, ValueError, RecursionError) as exc:
         result["error"] = (
@@ -225,6 +257,99 @@ def open_report(path):
         webbrowser.open(path.resolve().as_uri())
 
 
+def audit_lines(result):
+    audit = result.get("audit")
+    if not isinstance(audit, dict):
+        return []
+    labels = {
+        "review": "待复核",
+        "changed": "观察到数值变化",
+        "checked": "本轮未见差异",
+        "unverified": "未完成",
+    }
+    roles = {"current": "同版变化", "shared": "多入口对照", "version": "两版对照"}
+    kinds = {
+        "normal": "正常输入",
+        "duplicate": "重复记录",
+        "null": "空值",
+        "unmatched": "无法关联",
+        "boundary": "筛选边界",
+        "near": "边界附近",
+        "outlier": "范围外的值",
+        "reviewed": "指定样例",
+    }
+
+    def rows(key):
+        value = audit.get(key)
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+    findings = rows("findings")
+    comparisons = rows("comparisons")
+    checks = rows("checks")
+    try:
+        observed = int(audit.get("changes", 0) or 0)
+    except (TypeError, ValueError):
+        observed = 0
+    if not observed:
+        for check in checks:
+            try:
+                observed += int(check.get("changed", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+    lines = [
+        f"数值对照 {labels.get(audit.get('status'), str(audit.get('status', '')))}"
+        f" · 探测 {audit.get('attempts', 0)} 次 · 待复核 {len(findings)} 处"
+        f" · 当前入口 {len(checks)} 个 · 变化扰动 {observed} 次"
+    ]
+    history = audit.get("history")
+    if isinstance(history, dict) and history:
+        hlabels = {"selected": "已选定旧版", "unavailable": "未取得历史对照"}
+        text = hlabels.get(history.get("status"), str(history.get("status", "历史对照")))
+        for key, title in (("entry", "入口"), ("base", "旧版"), ("reason", "说明")):
+            if history.get(key):
+                value = str(history[key])
+                if key == "base":
+                    value = value[:12]
+                text += f" · {title} {value}"
+        lines.append("  " + text)
+    for row in comparisons:
+        role = roles.get(row.get("role"), str(row.get("role", "对照")))
+        left, right = row.get("left", ""), row.get("right", "")
+        arrow = f" {left} → {right}" if right else f" {left}"
+        status = {
+            "different": "待复核",
+            "same": "未见差异",
+            "unverified": "未验证",
+        }.get(row.get("status"), str(row.get("status", "")))
+        detail = f"已比较 {row.get('tested', 0)} 项"
+        if row.get("unverified"):
+            detail += f"，未验证 {row['unverified']} 项"
+        if row.get("reason"):
+            detail += " · " + str(row["reason"])
+        lines.append(f"  {status} · {role}{arrow} · {detail}")
+    for number, item in enumerate(findings, 1):
+        change = item.get("change") if isinstance(item.get("change"), dict) else {}
+        raw_kind = str(change.get("kind", "输入变化"))
+        parts = [kinds.get(raw_kind, raw_kind)]
+        if change.get("file"):
+            where = str(change["file"])
+            if change.get("column"):
+                where += "." + str(change["column"])
+            parts.append(where)
+        full = item.get("full") if isinstance(item.get("full"), dict) else {}
+        metric = item.get("metric") or full.get("metric")
+        if metric:
+            parts.append("输出 " + str(metric))
+        role = roles.get(item.get("role"), str(item.get("role", "对照")))
+        lines.append(
+            f"  待复核 #{number} · {role} · {item.get('entry', '')}"
+            + (f" → {item['other']}" if item.get("other") else "")
+            + " · "
+            + " · ".join(parts)
+        )
+    return lines
+
+
 def command(args, root):
     result, code = run_repository(args, root)
     if args.json:
@@ -243,6 +368,10 @@ def command(args, root):
                 f"检查 {n['inspected']} 个文件，发现 {n['candidates']} 个候选，"
                 f"缺少 {result['missing']} 份输入，生成 {result['generated']} 份样本。"
             )
+            if args.mode == "replay":
+                print(
+                    f"通过 {result['counts'].get('replayed', 0)} 个入口，部分完成 {result['counts'].get('partial', 0)} 个，另有 {n['deferred']} 个候选待处理。"
+                )
         for item in result["entries"]:
             print(" ", item["status"].upper(), item["entry"])
             for key, row in item["inputs"].items():
@@ -251,6 +380,8 @@ def command(args, root):
                 print("    ", check["name"], check["rows"], "rows")
             if item.get("error"):
                 print("    ", item.get("at", ""), item["error"])
+        for line in audit_lines(result):
+            print(line)
         if result.get("error"):
             print("  !", result["error"])
         if result.get("run"):

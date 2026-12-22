@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "framesprout"
-version = "0.2.0"
-description = "Find missing CSVs in pandas repositories, generate fixtures, and replay supported data operations."
+version = "0.4.0"
+description = "Generate synthetic inputs from pandas code, reproduce calculation differences and retest approved results."
 readme = "README.md"
 requires-python = ">=3.11"
 keywords = ["pandas", "fixtures", "notebook", "reproducibility", "synthetic-data"]
@@ -18,7 +18,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-runner = ["pandas>=2.1,<4", "psutil>=5.9; platform_system == 'Windows'"]
+runner = ["pandas>=2.1,<4", "numpy>=1.24,<3", "scikit-learn>=1.5,<2", "psutil>=5.9; platform_system == 'Windows'"]
 notebook = ["pandas>=2.1,<4", "nbclient>=0.10,<1", "nbformat>=5.9,<6", "ipykernel>=6.29,<8"]
 test = ["pytest>=8", "pyyaml>=6", "ruff>=0.8"]
 

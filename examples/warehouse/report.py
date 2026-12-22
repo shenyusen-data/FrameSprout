@@ -1,4 +1,5 @@
 """Demo of typed inputs, derived columns, date parsing and output validation."""
+
 from pathlib import Path
 
 import pandas as pd
