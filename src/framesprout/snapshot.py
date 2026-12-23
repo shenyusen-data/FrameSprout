@@ -55,7 +55,7 @@ def download(url, cancel=None):
     )
     end = time.monotonic() + 60
     try:
-        with opener.open(request, timeout=18) as response:
+        with opener.open(request, timeout=5 if cancel is not None else 18) as response:
             size = response.headers.get("Content-Length")
             require(not size or int(size) <= MAX_BYTES, "仓库快照超过 40 MiB，请选用精简仓库。")
             data = bytearray()
@@ -63,18 +63,21 @@ def download(url, cancel=None):
                 check_cancelled(cancel)
                 require(time.monotonic() < end, "仓库下载超过 60 秒。")
                 block = response.read(65536)
+                check_cancelled(cancel)
                 if not block:
                     break
                 data.extend(block)
                 require(len(data) <= MAX_BYTES, "仓库快照超过 40 MiB。")
             return bytes(data)
     except urllib.error.HTTPError as exc:
+        check_cancelled(cancel)
         if exc.code == 404:
             raise Problem(
                 "未找到公开仓库或该版本。请检查仓库名和分支，私有仓库可改用本地 ZIP。"
             ) from exc
         raise Problem(f"GitHub 返回 HTTP {exc.code}，可稍后重试或选择本地 ZIP。") from exc
     except (OSError, ValueError) as exc:
+        check_cancelled(cancel)
         raise Problem("无法从 codeload.github.com 下载仓库，请检查网络或改用本地 ZIP。") from exc
 
 
@@ -157,6 +160,7 @@ class Snapshot:
                 "\\" not in raw
                 and "\0" not in raw
                 and not raw.startswith("/")
+                and not any(re.match(r"^[A-Za-z]:", part) for part in raw.split("/"))
                 and all(c not in ("", ".", "..") for c in raw.split("/")),
                 "ZIP 含不安全路径。",
             )

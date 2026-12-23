@@ -17,6 +17,7 @@ STATUS = {
     "needs_input": "需要复核",
     "error": "处理失败",
     "timeout": "分析超时",
+    "cancelled": "分析已取消",
     "no_entry": "未找到入口",
     "unsupported": "超出回放范围",
 }
@@ -510,10 +511,13 @@ def html_report(result):
     css = Path(__file__).with_name("review.css").read_text("utf8")
     trusted = result["mode"] == "trusted"
     note = (
-        "已选择真实执行指定入口。工作副本没有安全沙箱能力。"
+        "真实执行需要显式授权；工作副本没有安全沙箱能力。"
         if trusted
         else "受限回放只计算明确支持的数据操作，未直接运行仓库程序或安装其依赖。"
     )
+    resource = result.get("memory_budget", {})
+    if resource.get("status") in ("unavailable", "partial", "not_sampled"):
+        note += " 本次未取得完整的进程树内存采样，不能确认内存预算得到执行。"
     metrics = [
         ("检查文件", inv.get("inspected", 0)),
         ("缺失输入", result.get("missing", 0)),

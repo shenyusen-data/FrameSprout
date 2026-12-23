@@ -93,7 +93,8 @@ def test_runtime_failure_not_leaked(cli, tmp_path):
 
 def test_timeout_and_no_baseline(cli, tmp_path):
     entry(tmp_path, "import time\ntime.sleep(20)")
-    r = cli("check", "main.py", "--trusted", "--timeout", "1", code=1)
+    r = cli("check", "main.py", "--trusted", "--timeout", "1", code=2)
+    assert r["status"] == "unverified"
     assert r["execution"]["error"] == "TimeoutExpired"
     assert not Path("framesprout.json").exists()
 

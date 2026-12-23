@@ -237,6 +237,20 @@ def compare_tables(before, after, atol=0):
     keys = before["keys"]
     removed = sorted(set(cols) - set(after["columns"]))
     added = sorted(set(after["columns"]) - set(cols))
+    if not removed and not added and cols != after["columns"]:
+        changes = [
+            {"kind": "column_order", "key": {}, "column": old, "before": old, "after": new}
+            for old, new in zip(cols, after["columns"], strict=True)
+            if old != new
+        ]
+        return {
+            "status": "different",
+            "reason": "输出列顺序变化。",
+            "count": len(changes),
+            "changes": changes[:12],
+            "before_rows": len(before["rows"]),
+            "after_rows": len(after["rows"]),
+        }
     if removed or added:
         details = []
         for label, names in (("缺少列", removed), ("新增列", added)):

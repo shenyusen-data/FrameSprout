@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "framesprout"
-version = "0.4.1"
+version = "0.4.2"
 description = "Generate synthetic inputs from pandas code, reproduce calculation differences and retest approved results."
 readme = "README.md"
 requires-python = ">=3.11"

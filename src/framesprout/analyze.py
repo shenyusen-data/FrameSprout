@@ -112,6 +112,7 @@ class Analyzer:
         self.pandas = set()
         self.numpy = set()
         self.splitters = set()
+        self.displays = {"display", "IPython.display.display"}
         self.imports = {}
         self.at = ""
         self.cell = ""
@@ -458,6 +459,14 @@ class Analyzer:
             kind = "number" if func in ("sum", "mean", "median", "std", "var", "prod") else ""
             self.resolve(x, name, node, "aggregate " + func, kind)
 
+        if method in ("nlargest", "nsmallest"):
+            # The method preserves the frame's columns. A ranking column must
+            # be orderable by pandas; explicit numeric/date hints remain authoritative.
+            fields = strings(arg(1, "columns"))
+            require(fields, "Use explicit ranking columns or provide a reviewed example.")
+            for name in fields:
+                self.resolve(x, name, node, method, "number")
+            return x.clone()
         if method == "merge":
             props = dict(kw)
             if len(args) > 2:
@@ -664,17 +673,21 @@ class Analyzer:
                         self.model.column(ref).kind = "integer"
                 return ser
             return UNKNOWN
-        if method == "print":
-            if not self.stack:
-                for i, arg in enumerate(args):
-                    if isinstance(arg, (Frame, Series)) or arg is HELPER_RESULT:
-                        self.model.result = "@display"
-                        self.model.helper_display = (
-                            {"line": node.lineno, "arg": i, "cell": self.cell}
-                            if arg is HELPER_RESULT
-                            else {}
-                        )
-            return UNKNOWN
+        output = fname == "print" or (self.cell and fname in self.displays)
+        if output and self.location == self.model.entry:
+            for i, arg in enumerate(args):
+                if isinstance(arg, (Frame, Series)) or arg is HELPER_RESULT or arg is UNKNOWN:
+                    # A named but opaque transform must not fall back to its input.
+                    self.model.result = "@display"
+                    self.model.helper_display = {
+                        "line": node.lineno,
+                        "col": node.col_offset,
+                        "arg": i,
+                        "scope": self.stack[-1] if self.stack else "<module>",
+                        "cell": self.cell,
+                        "kind": "print" if fname == "print" else "display",
+                    }
+            return None
         if obj is HELPER_RESULT and method == "to_csv":
             return self.frame_call(node, Frame([]), method, args, kw)
         if obj is HELPER or obj is HELPER_RESULT or self.env.get(fname) is HELPER:
@@ -938,8 +951,12 @@ class Analyzer:
     def assign(self, target, what, node):
         if isinstance(target, ast.Name):
             self.env[target.id] = what
-            if not self.stack:
-                if what is HELPER_RESULT or (isinstance(what, (Frame, Series)) and not what.grouped):
+            if not self.stack and not self.model.helper_display:
+                if (
+                    (what is UNKNOWN and self.model.result != target.id)
+                    or what is HELPER_RESULT
+                    or (isinstance(what, (Frame, Series)) and not what.grouped)
+                ):
                     self.model.result = target.id
                 elif self.model.result == target.id:
                     self.model.result = ""
@@ -961,7 +978,7 @@ class Analyzer:
                     base.columns[c] = None
                     if isinstance(what, Series) and what.raw and len(what.refs) == 1:
                         base.columns[c] = what.refs[0]
-                if not self.stack and isinstance(obj, ast.Name):
+                if not self.stack and not self.model.helper_display and isinstance(obj, ast.Name):
                     self.model.result = obj.id
         elif isinstance(target, (ast.List, ast.Tuple)) and isinstance(what, list):
             for name, v in zip(target.elts, what, strict=True):
@@ -1038,6 +1055,8 @@ class Analyzer:
                     for a in s.names:
                         if a.name == "train_test_split":
                             self.splitters.add(a.asname or a.name)
+                elif isinstance(s, ast.ImportFrom) and s.module == "IPython.display":
+                    self.displays.update(a.asname or a.name for a in s.names if a.name == "display")
                 elif isinstance(s, ast.ImportFrom) and s.module == "pandas":
                     for a in s.names:
                         self.imports[a.asname or a.name] = a.name
@@ -1056,15 +1075,20 @@ class Analyzer:
                     for t in s.targets if isinstance(s, ast.Assign) else [s.target]:
                         self.assign(t, val, s)
                 elif isinstance(s, ast.Expr):
+                    previous_display = self.model.helper_display
                     val = self.value(s.value)
                     if (
                         self.cell
-                        and (isinstance(val, (Frame, Series)) or val is HELPER_RESULT)
+                        and (
+                            isinstance(val, (Frame, Series))
+                            or val is HELPER_RESULT
+                            or (val is UNKNOWN and previous_display is self.model.helper_display)
+                        )
                         and s == body[-1]
                         and not self.stack
                     ):
                         self.model.result = "@display"
-                        self.model.helper_display = {"cell": self.cell} if val is HELPER_RESULT else {}
+                        self.model.helper_display = {"cell": self.cell, "kind": "expression"}
                 elif (
                     isinstance(s, ast.If)
                     and isinstance(s.test, ast.Compare)
@@ -1111,7 +1135,13 @@ class Analyzer:
                         self.warn(s, "只分析最多 32 个静态字段名的循环。", False)
                 elif any(
                     isinstance(child, ast.Call)
-                    and dotted(child.func).split(".")[-1] in ("read_csv", "merge", "to_csv")
+                    and (
+                        dotted(child.func).split(".")[-1] in ("read_csv", "merge", "to_csv")
+                        or (
+                            dotted(child.func) in ({"print"} | self.displays)
+                            and any(not isinstance(a, ast.Constant) for a in child.args)
+                        )
+                    )
                     for child in ast.walk(s)
                 ):
                     self.warn(

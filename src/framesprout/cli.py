@@ -212,6 +212,9 @@ def analyze_run(args, root, folder, result):
     result["execution"] = run(
         root, folder, model, expect, positive(args.timeout, "timeout", 3600), include
     )
+    if result["execution"].get("unverified") or result["execution"].get("cleanup_incomplete"):
+        result["status"] = "unverified"
+        return 2
     result["status"] = "passed" if result["execution"]["passed"] else "failed"
     return 0 if result["status"] == "passed" else 1
 
@@ -311,6 +314,8 @@ def main(argv=None):
             code = 0
         else:
             if args.action == "check":
+                if not args.trusted:
+                    result["reason"] = "authorization_required"
                 require(
                     args.trusted,
                     "check runs project code. Use --trusted only after review, or use scan/generate.",

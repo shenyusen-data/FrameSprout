@@ -135,6 +135,7 @@ def html_report(folder, r, schema):
         "generated": "已生成模拟数据 · 未执行",
         "passed": "示例验收通过",
         "failed": "示例验收失败",
+        "unverified": "未验证 · 未能完成检查",
         "needs_input": "需要作者确认",
         "drift": "检测到结构变化",
         "error": "无法完成检查",

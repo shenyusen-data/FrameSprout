@@ -475,7 +475,11 @@ def test_frozen_worker_reuses_only_validated_pyinstaller_context(monkeypatch, tm
     monkeypatch.setenv("_PYI_ARCHIVE_FILE", str(executable))
     monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
     monkeypatch.setenv("_PYI_SPLASH_IPC", "1234")
-    monkeypatch.setattr(repository.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(
+        repository,
+        "start_worker",
+        lambda *a, **kw: (_FakePopen(*a, **kw), SimpleNamespace(close=lambda: True)),
+    )
 
     repository.isolated(b"PK", {"mode": "scan"}, isolated)
     assert _FakePopen.last.timeouts == [90]
@@ -609,7 +613,11 @@ def test_timeout_preserves_bounded_checkpoint_and_safe_stderr(monkeypatch, tmp_p
         "checkpoint": {"completed": 1, "total": 3, "stage": "entries"},
     }
     (folder / "checkpoint.json").write_text(json.dumps(checkpoint), encoding="utf8")
-    monkeypatch.setattr(repository.subprocess, "Popen", _HangingPopen)
+    monkeypatch.setattr(
+        repository,
+        "start_worker",
+        lambda *a, **kw: (_HangingPopen(*a, **kw), SimpleNamespace(close=lambda: True)),
+    )
     monkeypatch.setattr(repository, "stop_process", lambda proc: proc.kill())
 
     partial = repository.isolated(b"PK", {"mode": "replay", "audit": True}, folder)
@@ -672,7 +680,11 @@ def test_timeout_does_not_close_blocked_stderr_from_main_thread(monkeypatch, tmp
             super().__init__(command, **kwargs)
             self.stderr = stream
 
-    monkeypatch.setattr(repository.subprocess, "Popen", BlockedPopen)
+    monkeypatch.setattr(
+        repository,
+        "start_worker",
+        lambda *a, **kw: (BlockedPopen(*a, **kw), SimpleNamespace(close=lambda: True)),
+    )
     monkeypatch.setattr(repository, "stop_process", lambda proc: proc.kill())
     started = time.monotonic()
     partial = repository.isolated(b"PK", {"mode": "scan"}, folder)
@@ -715,7 +727,11 @@ def test_cancel_event_stops_repository_worker(monkeypatch, tmp_path):
         "psutil",
         SimpleNamespace(Process=lambda pid: Child(), Error=Exception),
     )
-    monkeypatch.setattr(repository.subprocess, "Popen", CancelPopen)
+    monkeypatch.setattr(
+        repository,
+        "start_worker",
+        lambda *a, **kw: (CancelPopen(*a, **kw), SimpleNamespace(close=lambda: True)),
+    )
     monkeypatch.setattr(repository, "stop_process", lambda proc: proc.kill())
     timer = threading.Timer(0.2, cancel.set)
     timer.start()

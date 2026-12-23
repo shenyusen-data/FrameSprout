@@ -107,22 +107,17 @@ print(df)
     (tmp_path / "main.py").write_text(script, encoding="utf8")
     run = cli("record", "main.py", "--trusted", "--cases", "1")
     pids = [int(path.read_text("utf8")) for path in (tmp_path / run["run"]).rglob("child.pid")]
-    try:
-        assert pids
-        for pid in pids:
-            if not psutil.pid_exists(pid):
-                continue
-            proc = psutil.Process(pid)
-            try:
-                proc.wait(timeout=3)
-            except psutil.TimeoutExpired:
-                pytest.fail(f"background descendant {pid} survived normal worker exit")
-    finally:
-        for pid in pids:
-            try:
-                psutil.Process(pid).kill()
-            except psutil.Error:
-                pass
+    # Observe only; the helper has a short finite lifetime. Never terminate a
+    # PID recovered from a file after its original owner may already have exited.
+    assert pids
+    for pid in pids:
+        try:
+            child = psutil.Process(pid)
+            child.wait(timeout=3)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.TimeoutExpired:
+            pytest.fail(f"background descendant {pid} survived normal worker exit")
 
 
 def test_hand_edited_invalid_metadata_is_rejected_before_execution(cli, tmp_path):

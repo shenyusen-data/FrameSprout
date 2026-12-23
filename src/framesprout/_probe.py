@@ -10,6 +10,7 @@ import hashlib
 import json
 import runpy
 import sys
+from itertools import islice
 from pathlib import Path
 
 import pandas as pd
@@ -38,19 +39,33 @@ def read(*args, **kwargs):
 
 def observe(obj):
     if isinstance(obj, OBJECTS):
-        DISPLAY[:] = [obj]
+        DISPLAY[:] = [obj.copy(deep=True) if TARGET else obj]
 
 
-def capture_print(*args, **kwargs):
+def capture_args(args, caller, kind):
     if not TARGET:
         for arg in args:
             observe(arg)
-    elif TARGET.get("active", True) and "arg" in TARGET:
-        caller = sys._getframe(1)
-        if caller.f_globals.get("__name__") == "__main__" and caller.f_lineno == TARGET["line"]:
-            DISPLAY.clear()
-            if TARGET["arg"] < len(args):
-                observe(args[TARGET["arg"]])
+        return
+    if not TARGET.get("active", True) or TARGET.get("kind", "print") != kind or "arg" not in TARGET:
+        return
+    # CPython 3.11+ provides the actual call span, even for two calls on one line.
+    pos = next(islice(caller.f_code.co_positions(), caller.f_lasti // 2, None), None)
+    if (
+        caller.f_globals.get("__name__") != "__main__"
+        or ("scope" in TARGET and caller.f_code.co_name != TARGET["scope"])
+        or not pos
+        or pos[0] != TARGET["line"]
+        or ("col" in TARGET and pos[2] != TARGET["col"])
+    ):
+        return
+    DISPLAY.clear()
+    if TARGET["arg"] < len(args):
+        observe(args[TARGET["arg"]])
+
+
+def capture_print(*args, **kwargs):
+    capture_args(args, sys._getframe(1), "print")
     return PRINT(*args, **kwargs)
 
 
@@ -117,6 +132,17 @@ def install(target=None):
     except AttributeError:
         return
     if shell:
+        from IPython import display as api
+
+        original = api.display
+
+        @functools.wraps(original)
+        def capture_display(*args, **kwargs):
+            capture_args(args, sys._getframe(1), "display")
+            return original(*args, **kwargs)
+
+        api.display = capture_display
+        shell.user_ns["display"] = capture_display
         if TARGET:
             shell.events.register("pre_run_cell", cell_start)
         shell.events.register("post_run_cell", cell_end)

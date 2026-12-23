@@ -21,6 +21,8 @@ def notebook(job, probe, out):
     code = [
         (n, "".join(c["source"])) for n, c in enumerate(raw["cells"], 1) if c.get("cell_type") == "code"
     ]
+    # Distinguish repeated cells without shifting user line numbers or hiding their last expression.
+    code = [(n, f"{s}\n# FrameSprout original cell {n}") for n, s in code]
     target = job.get("helper_display", {})
     if target:
         selected = next(s for n, s in code if f"cell {n}" == target["cell"])

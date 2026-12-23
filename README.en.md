@@ -6,7 +6,7 @@ Generate small CSV fixtures for a pandas project whose data cannot ship with the
 
 ## 0.4.x · From missing data to numerical regression
 
-This source is the 0.4.1 repair candidate. Public download links still refer to the released v0.4.0; use the corresponding local source/build for 0.4.1 behavior.
+This working tree is **unreleased v0.4.2 development**. [v0.4.0](https://github.com/shenyusen-data/FrameSprout/releases/tag/v0.4.0) is the stable download; [v0.4.1](https://github.com/shenyusen-data/FrameSprout/releases/tag/v0.4.1) is a public prerelease and does not contain these changes. The Windows EXE provides repository mode only. Install the Python CLI from this checkout to use record/pin/verify; use the runner extra for scripts or the notebook extra for notebooks, plus the program's own dependencies. For release assets, compare SHA-256 against the checksum list on the matching release; GitHub-generated Source code links are not the uploaded source archive.
 
 Start with one public GitHub URL. FrameSprout discovers pandas scripts and notebooks, infers missing CSV inputs, generates related synthetic tables and performs bounded replay without executing repository Python. It can also compare complete small outputs and pre-chart grouped metrics across synthetic input perturbations, entries sharing the same canonical table, and an explicitly selected or automatically located older revision. Findings stay marked “for review” and include reduced input evidence when a difference reproduces reliably.
 

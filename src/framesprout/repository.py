@@ -15,7 +15,7 @@ from . import __version__
 from .config import positive, validate_hints
 from .model import AnalysisCancelled, Problem, check_cancelled, contained, dump, link, load, require
 from .repo_report import STATES, html_report
-from .runner import cleanup_residual, drain_stderr, environment, job_guard
+from .runner import cleanup_residual, drain_stderr, environment, start_worker
 from .runner import stop as stop_process
 from .snapshot import MAX_BYTES, download, github_url
 
@@ -159,11 +159,15 @@ def _feed_process(proc, payload):
                 pass
 
 
-def monitor(proc, stop, exceeded, cancel=None):
+def monitor(proc, stop, exceeded, cancel=None, measurement=None):
+    measurement = {} if measurement is None else measurement
+    measurement.update(limit_mib=640, status="not_sampled")
     try:
         import psutil
     except ImportError:
         psutil = None
+    if psutil is None:
+        measurement["status"] = "unavailable"
     if psutil is None and cancel is None:
         return
     child = None
@@ -176,15 +180,24 @@ def monitor(proc, stop, exceeded, cancel=None):
             if child is None:
                 child = psutil.Process(proc.pid)
             rss = child.memory_info().rss
+            complete = True
             for descendant in child.children(recursive=True):
                 try:
                     rss += descendant.memory_info().rss
                 except (psutil.Error, OSError):
+                    complete = False
                     continue
+            if not complete or measurement["status"] in ("unavailable", "partial"):
+                measurement["status"] = "partial"
+            else:
+                measurement["status"] = "sampled"
             if rss > 640 * 1024**2:
                 exceeded.set()
                 break
         except (psutil.Error, OSError):
+            measurement["status"] = (
+                "partial" if measurement["status"] in ("sampled", "partial") else "unavailable"
+            )
             # Measurement failure is not a cancellation signal. Keep listening.
             continue
     else:
@@ -252,6 +265,8 @@ def _preserved_report(folder):
             "inventory": inventory,
             "entries": entries,
         }
+        if name == "checkpoint.json":
+            result["checkpoint_warning"] = "仅恢复最近一次成功写入的进度；实际已处理的入口可能更多。"
         checkpoint = data.get("checkpoint")
         if isinstance(checkpoint, dict):
             result["checkpoint"] = {
@@ -261,6 +276,12 @@ def _preserved_report(folder):
                 if isinstance(checkpoint.get("stage"), str)
                 else "entries",
             }
+            if name == "checkpoint.json" and checkpoint.get("stage") == "audit":
+                from .repo_engine import read_audit_progress
+
+                confirmed = read_audit_progress(folder)
+                if confirmed is not None:
+                    result["checkpoint"]["confirmed_evidence_groups"] = confirmed
             for field in ("missing", "generated"):
                 if field in checkpoint:
                     result["checkpoint"][field] = count_from(checkpoint[field])
@@ -268,14 +289,16 @@ def _preserved_report(folder):
     return {}
 
 
-def _completion_message(prefix, suffix, partial, audit_timeout=False):
+def _completion_message(prefix, suffix, partial):
     checkpoint = partial.get("checkpoint", {})
     completed = checkpoint.get("completed", len(partial.get("entries", [])))
     total = checkpoint.get("total", completed)
     if not total:
         return prefix + suffix
-    if audit_timeout and completed == total and checkpoint.get("stage") == "audit":
+    if completed == total and checkpoint.get("stage") == "audit":
         middle = f"已保留 {completed}/{total} 个入口，数值对照未完成。"
+        if (count := checkpoint.get("confirmed_evidence_groups")) is not None:
+            middle += f"已确认写完至少 {count} 组审计证据。"
     else:
         middle = f"已保留 {completed}/{total} 个已完成入口。"
     return prefix + middle + suffix
@@ -290,6 +313,9 @@ def write_run_log(folder, result, steps):
     lines.append(f"status: {result.get('status', 'error')}")
     if result.get("error"):
         lines.append("error: " + _safe_text(result["error"], 1200))
+    resource = result.get("memory_budget", {})
+    if resource.get("status") in {"partial", "unavailable", "not_sampled"}:
+        lines.append("memory_budget: " + resource["status"])
     if result.get("worker_log"):
         lines.append("worker_log: " + _safe_text(result["worker_log"], 80))
     raw = ("\n".join(lines) + "\n").encode("utf-8", "ignore")
@@ -317,7 +343,7 @@ def isolated(data, options, folder, base_data=b"", cancel=None):
     if getattr(sys, "frozen", False):
         command = [sys.executable, "--framesprout-worker"]
     check_cancelled(cancel)
-    proc = subprocess.Popen(
+    proc, job = start_worker(
         command,
         cwd=folder,
         env=_isolated_environment(folder),
@@ -327,9 +353,11 @@ def isolated(data, options, folder, base_data=b"", cancel=None):
         start_new_session=(os.name == "posix"),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    job = job_guard(proc)
     stop_event, exceeded = threading.Event(), threading.Event()
-    watcher = threading.Thread(target=monitor, args=(proc, stop_event, exceeded, cancel), daemon=True)
+    measurement = {"status": "not_sampled", "limit_mib": 640}
+    watcher = threading.Thread(
+        target=monitor, args=(proc, stop_event, exceeded, cancel, measurement), daemon=True
+    )
     watcher.start()
     diagnostics = {"bytes": 0}
     feeder = threading.Thread(
@@ -370,7 +398,7 @@ def isolated(data, options, folder, base_data=b"", cancel=None):
         diagnostic.append("category: " + diagnostics["category"])
     if reader.is_alive() or diagnostics.get("incomplete"):
         diagnostic.append("stderr_complete: false")
-    log_field = {}
+    log_field = {"memory_budget": measurement.copy()}
     if stderr_bytes or timed_out or exceeded.is_set() or proc.returncode:
         log_text = "\n".join(diagnostic) + "\n"
         if len(log_text.encode("utf8")) > DIAGNOSTIC_LIMIT:
@@ -398,7 +426,6 @@ def isolated(data, options, folder, base_data=b"", cancel=None):
         message = _completion_message(
             *failure,
             partial,
-            audit_timeout=timed_out and bool(options.get("audit")),
         )
         return {
             **partial,
@@ -431,6 +458,8 @@ def summarize(result):
     for field in ("missing", "generated"):
         if field in result.get("checkpoint", {}):
             result[field] = result["checkpoint"][field]
+    if result.get("cancelled"):
+        return "cancelled", 2
     if result.get("timed_out"):
         return "timeout", 2
     if result.get("error"):
@@ -546,7 +575,7 @@ def run_repository(args, root, progress=lambda text: None, cancel=None):
         result.update(isolated(data, options, folder, base_data, cancel))
         result["status"], code = summarize(result)
     except AnalysisCancelled as exc:
-        result.update(error=str(exc), cancelled=True)
+        result.update(status="cancelled", error=str(exc), cancelled=True)
         code = 2
     except (Problem, OSError, ValueError, RecursionError) as exc:
         result["error"] = (
@@ -680,7 +709,7 @@ def command(args, root):
     else:
         print(f"FrameSprout {__version__}  ·  {result['status'].upper()}  ·  {result.get('repo', '')}")
         if args.mode == "trusted":
-            print("已选择真实执行。工作副本没有安全沙箱能力。")
+            print("真实执行需要显式授权；工作副本没有安全沙箱能力。")
         else:
             print("受限模式，不导入仓库代码。模拟数据仅用于测试。")
         if result.get("commit"):

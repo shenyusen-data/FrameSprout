@@ -6,10 +6,10 @@
 
 ## 安装与目录
 
-项目支持 Python 3.11 及以上版本，建议在独立环境中安装。以下以本地 0.4.1 候选 Wheel 为例，在制品所在目录运行；若用其他版本，请换成实际文件名：
+项目支持 Python 3.11 及以上版本，建议在独立环境中安装。以下以从 v0.4.2 工作区构建的本地 Wheel 为例（未公开发布），在制品所在目录运行；若用其他版本，请换成实际文件名：
 
 ```sh
-python -m pip install "./framesprout-0.4.1-py3-none-any.whl[notebook]"
+python -m pip install "./framesprout-0.4.2-py3-none-any.whl[notebook]"
 framesprout --version
 ```
 
@@ -46,7 +46,7 @@ framesprout --version
 | `hints.example.json` | 人工修订起点，动态路径里的 `REVIEW_PATH.csv` 是待替换占位。 |
 | `AI-REVIEW.md`、`review.request.json` | 可选的 AI 复核说明和精简问题。分享前先检查内部字段、相对路径和诊断。 |
 
-`review` 是可继续但建议核实的假设，例如合并后引用的列来自哪张表。`error` 需要先解决。退出码 0 表示请求的阶段完成，1 表示结构变化、运行或断言失败，2 表示需要补充信息、参数或本地文件有问题。`scanned` 和 `generated` 都没有执行 Python 入口。
+`review` 是可继续但建议核实的假设，例如合并后引用的列来自哪张表。`error` 需要先解决。退出码 0 表示请求的阶段完成，1 表示结构变化、运行或断言失败，2 表示未验证，例如参数、依赖或文件有问题、超时、取消或未授权。授权拒绝不等于业务数值回归。`scanned` 和 `generated` 都没有执行 Python 入口。
 
 ## 补充规则
 
@@ -76,7 +76,7 @@ framesprout check main.py --trusted --draft --hints reviewed.json
 - 对于 `pd.read_csv(some_function())`，在报告指明的位置给出 `"paths": {"lookup.py:3": "parts.csv"}`。这只指定模拟表放在哪里，目标代码仍须自行解析到该相对路径。Notebook 位置如 `attendance.ipynb:cell 3:1`，单元格编号含 Markdown，从 1 开始。
 - 仅在没有显式关联键时使用 `"joins": [{"left":"a.csv","right":"b.csv","on":["id"]}]`。对于这种隐式关联，左右推断出的同名输入列需要与已确认的键吻合。详见 [Notebook 复核配置](../examples/workshops/reviewed.json)。
 - `expect` 会替代默认输出选择。可指定 `{"variable":"summary","min_rows":2,"columns":["city","total"]}` 或 `{"file":"dispatch.csv","min_rows":1}`。变量须为顶层 DataFrame 或 Series。`@display` 指最后一次捕获的表或序列，来自 print 或 Notebook 单元格结果。命名索引不计入列。结构检查要求有表头、逗号分隔的 UTF-8 CSV，最大 32 MiB；数值回归快照另有 2,000,000 字节及完整表大小限制，按字段文本比较。
-- 默认优先检查推断到的输出 CSV，否则使用最后识别的结果变量或显示结果，`check` 默认行数至少为 1；0.4.1 的 `record` 默认允许合法空表。默认结果有时是中间表。对真实项目，建议显式写出最重要的业务输出列和最少行数。
+- v0.4.2 本地开发版默认优先检查输出 CSV，其次是入口明确显示的表，再其次是最后的候选变量。无法确认显示输出时报告未验证，不用读入的原表代替。`check` 默认至少一行，`record` 的推断规则允许合法空表。重要项目建议通过 `hints.expect` 明确指定业务输出及其约束；排除生成扰动必须显式选择，见[回归指南](REGRESSION.md)。
 - 配置是声明式 JSON。工具不会主动把数据交给 AI，也不自动加载 AI 的回答。需要帮助时，先检查提示包，再自行交给已有的 AI 工具，复核它返回的字段名、类型、值和路径后使用 `--hints`。
 
 ## 样本为什么能关联

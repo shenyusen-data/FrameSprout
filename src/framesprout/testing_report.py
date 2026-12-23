@@ -18,6 +18,7 @@ KINDS = {
 STATES = {
     "unverified": "未验证",
     "ready": "可供确认",
+    "excluded": "未纳入候选（未通过业务行数约束）",
     "failed": "测试失败",
     "passed": "通过",
     "stable": "两次结果一致",
@@ -105,6 +106,8 @@ def trusted_report(report):
 <div class="summary">{badge(report["status"])}<h1>{heading}</h1>
 <p>{label}　·　可信原程序　·　{len(report["cases"])} 组输入　·　绝对误差上限 {e(report.get("atol", 0))}</p>"""
     ]
+    if report.get("memory_budget", {}).get("status") == "not_enforced":
+        out.append("<p>可信本地执行设有运行超时，但不强制限制内存。</p>")
     if "error" in report:
         out.append(f'<p class="message">{e(report["error"])}</p>')
     if (

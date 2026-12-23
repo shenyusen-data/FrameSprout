@@ -35,6 +35,10 @@ class Difference(Exception):
     """The reviewed program ran, but its result no longer satisfies the saved shape."""
 
 
+class MinimumRows(Difference):
+    """All stable failed checks report only too few rows, never a missing output or column."""
+
+
 def add_parsers(sub):
     record = sub.add_parser(
         "record",
@@ -43,6 +47,12 @@ def add_parsers(sub):
     )
     record.add_argument("entry")
     record.add_argument("--hints")
+    record.add_argument(
+        "--exclude-min-rows-perturbations",
+        action="store_true",
+        help="Record only: report and exclude generated perturbations that fail only min_rows. "
+        "Normal and reviewed inputs must still pass; no approved rule is weakened.",
+    )
     record.add_argument("--include", action="append", default=[])
     record.add_argument("--seed", type=int, default=42)
     record.add_argument("--rows", type=int, default=30)
@@ -209,18 +219,26 @@ def decode_case(case, config):
 
 def check_legacy_target(suite, root, model=None):
     config = suite["config"]
-    if (
-        suite["environment"].get("framesprout") == "0.4.0"
-        and config["include"]
-        and "expect" not in config["hints"]
-    ):
-        entry = config["entry"]
-        model = model or analyze(
-            contained(root, entry), entry, config["hints"], include=config["include"]
-        )
+    version = suite["environment"].get("framesprout")
+    model = model or analyze(
+        contained(root, config["entry"]), config["entry"], config["hints"], include=config["include"]
+    )
+    implicit = "expect" not in config["hints"]
+
+    def targets(rules):
+        return [(r.get("file"), r.get("variable")) for r in rules]
+
+    legacy = version in ("0.4.0", "0.4.1")
+    if legacy and implicit:
         require(
-            config["expect"] == model.default_expect(),
-            "The old --include baseline may target the input. Review the result and record a new suite.",
+            targets(config["expect"]) == targets(model.default_expect()),
+            "The baseline may target an input or intermediate result (including old --include suites). "
+            "Review the intended output and record a new suite.",
+        )
+    if legacy and any(rule.get("variable") == "@display" for rule in config["expect"]):
+        raise Problem(
+            "The displayed output site cannot be confirmed for this baseline. "
+            "Review the result and record a new suite with the current version.",
         )
 
 
@@ -294,6 +312,8 @@ def prepare(args, root):
         "seed": positive(args.seed, "seed", 2**32 - 1, 0),
     }
     validate_config(config)
+    if any(rule.get("variable") == "@display" for rule in config["expect"]):
+        require(model.helper_display, "Cannot resolve @display. Use a named output in hints.expect.")
     positive(args.cases, "cases", 20)
     if args.samples:
         base = contained(root, args.samples)
@@ -357,7 +377,13 @@ def repeat(root, work, model, config, data, timeout, *, verifying=False):
     first, second = observations
     if not first["passed"] or not second["passed"]:
         require(first.get("checks") == second.get("checks"), "Repeated executions disagree.")
-        raise Difference("Saved output expectations no longer hold: " + " / ".join(failed))
+        failures = [item for item in first["checks"] if not item["passed"]]
+        exc = (
+            MinimumRows
+            if failures and all(item.get("reason") == "min_rows" for item in failures)
+            else Difference
+        )
+        raise exc("Saved output expectations no longer hold: " + " / ".join(failed))
     stable = differences(first["tables"], second["tables"], 0)
     require(all(v["status"] == "same" for v in stable.values()), "Repeated executions disagree.")
     return observations[0]
@@ -377,7 +403,9 @@ def exercise(args, root, folder, report):
     timeout = positive(args.timeout, "timeout", 3600)
     recording = args.action == "record"
     env = environment_info()
-    report.update(environment=env, mode="trusted")
+    report.update(
+        environment=env, mode="trusted", memory_budget={"limit_mib": None, "status": "not_enforced"}
+    )
     if recording:
         config, model, pairs = prepare(args, root)
         suite = {
@@ -421,6 +449,12 @@ def exercise(args, root, folder, report):
             "Reduce --rows or --cases.",
         )
         try:
+            if not model.helper_display and any(
+                r.get("variable") == "@display" for r in config["expect"]
+            ):
+                raise Problem(
+                    "Expected display output is absent or no longer resolves to a display site."
+                )
             obs = repeat(root, folder / cid, model, config, data, timeout, verifying=not recording)
             row["merge_rows"] = obs["merge_rows"]
             if recording:
@@ -451,6 +485,18 @@ def exercise(args, root, folder, report):
         except Difference as exc:
             if recording:
                 row["reason"] = str(exc)
+                if (
+                    isinstance(exc, MinimumRows)
+                    and change.get("kind") not in ("normal", "reviewed")
+                    and change.get("kind")
+                    in {"duplicate", "unmatched", "boundary", "null", "outlier", "near"}
+                ):
+                    if args.exclude_min_rows_perturbations:
+                        row["status"] = "excluded"
+                    else:
+                        row["reason"] += (
+                            " Keep the rule, or explicitly --exclude-min-rows-perturbations."
+                        )
             else:
                 row["status"] = "failed"
                 row["reason"] = str(exc)
@@ -490,7 +536,11 @@ def command(args, root):
         if args.action == "pin":
             code = pin(args, root, report)
         else:
-            require(args.trusted, "Use --trusted only for reviewed local code, helpers and cases.")
+            if not args.trusted:
+                report["reason"] = "authorization_required"
+                raise Problem(
+                    "Execution not authorized. Use --trusted only for reviewed local code, helpers and cases."
+                )
             folder = run_dir(root)
             report["run"] = folder.relative_to(root).as_posix()
             code = exercise(args, root, folder, report)

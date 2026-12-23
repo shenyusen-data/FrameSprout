@@ -76,7 +76,7 @@ def stop(proc):
             pass
         except OSError:
             incomplete = True
-    else:
+    elif getattr(proc, "_framesprout_guard", None) is None:
         try:
             import psutil
         except ImportError:
@@ -203,61 +203,102 @@ def job_guard(proc):
     return guard
 
 
+def _resume_worker(proc, kernel):
+    """Resume only the primary thread of our still-suspended, job-bound process."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    def bind(name, ret, *args):
+        fn = getattr(kernel, name)
+        fn.restype = ret
+        fn.argtypes = list(args)
+        return fn
+
+    H, D, B = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    snapshot = bind("CreateToolhelp32Snapshot", H, D, D)(4, 0)  # TH32CS_SNAPTHREAD
+    if snapshot in (None, ctypes.c_void_p(-1).value):
+        raise OSError("Cannot inspect suspended worker.")
+    try:
+        item = ThreadEntry()
+        item.dwSize = ctypes.sizeof(item)
+        first = bind("Thread32First", B, H, ctypes.POINTER(ThreadEntry))
+        next_thread = bind("Thread32Next", B, H, ctypes.POINTER(ThreadEntry))
+        ok = first(snapshot, ctypes.byref(item))
+        tids = []
+        while ok:
+            if item.th32OwnerProcessID == proc.pid:
+                tids.append(item.th32ThreadID)
+            item.dwSize = ctypes.sizeof(item)
+            ok = next_thread(snapshot, ctypes.byref(item))
+        if ctypes.get_last_error() != 18 or len(tids) != 1:  # ERROR_NO_MORE_FILES
+            raise OSError("Cannot identify suspended primary thread.")
+    finally:
+        kernel.CloseHandle(snapshot)
+    # The Popen process handle pins the identity; re-check that the opened
+    # thread handle belongs to precisely that process before touching it.
+    thread = bind("OpenThread", H, D, B, D)(0x0802, False, tids[0])
+    if not thread:
+        raise OSError("Cannot open suspended worker thread.")
+    try:
+        if bind("GetProcessIdOfThread", D, H)(thread) != proc.pid:
+            raise OSError("Worker thread identity changed.")
+        if bind("ResumeThread", D, H)(thread) != 1:
+            raise OSError("Unexpected worker suspension state.")
+    finally:
+        kernel.CloseHandle(thread)
+
+
+def start_worker(command, **kwargs):
+    """Launch the worker in its own group/Job before its first instruction."""
+    if os.name != "nt":
+        return subprocess.Popen(command, **kwargs), _JobGuard()
+    kwargs["creationflags"] = kwargs.get("creationflags", 0) | 0x00000004  # CREATE_SUSPENDED
+    proc = subprocess.Popen(command, **kwargs)
+    guard = None
+    try:
+        guard = job_guard(proc)
+        if guard.handle is None:
+            raise OSError("Job assignment unavailable.")
+        _resume_worker(proc, guard.kernel)
+        proc._framesprout_guard = guard
+        return proc, guard
+    except BaseException as exc:
+        try:
+            proc.kill()  # our still-held process handle, never a PID search
+            proc.wait(timeout=5)
+        finally:
+            if guard is not None:
+                guard.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        if isinstance(exc, (OSError, AttributeError, TypeError, ValueError)):
+            raise Problem("Windows Job containment failed; worker execution refused.") from exc
+        raise
+
+
 def cleanup_residual(pid):
-    """Stop descendants left behind after a worker exits, including on normal completion."""
-    if not isinstance(pid, int) or pid <= 0:
-        return
-    if os.name == "posix":
+    """POSIX group cleanup only. A dead Windows PID does not establish ownership."""
+    if os.name == "nt":
+        raise Problem("Worker cleanup incomplete: Windows Job closure could not be confirmed.")
+    if isinstance(pid, int) and pid > 0 and os.name == "posix":
         try:
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError as exc:
             raise Problem("Worker cleanup incomplete after stop request.") from exc
-        return
-    try:
-        import psutil
-    except ImportError:
-        return
-    try:
-        processes = list(psutil.process_iter(["pid", "ppid"]))
-    except (psutil.Error, OSError) as exc:
-        raise Problem("Worker cleanup incomplete after stop request.") from exc
-    children = {}
-    for process in processes:
-        try:
-            parent = process.info.get("ppid")
-        except (psutil.Error, OSError):
-            continue
-        if isinstance(parent, int) and parent > 0:
-            children.setdefault(parent, []).append(process)
-    pending = [pid]
-    seen = {pid}
-    found = []
-    while pending:
-        parent = pending.pop()
-        for child in children.get(parent, ()):
-            if child.pid in seen:
-                continue
-            seen.add(child.pid)
-            found.append(child)
-            pending.append(child.pid)
-    incomplete = False
-    for child in reversed(found):
-        try:
-            child.kill()
-        except psutil.NoSuchProcess:
-            pass
-        except (psutil.Error, OSError):
-            incomplete = True
-    if found:
-        try:
-            _, alive = psutil.wait_procs(found, timeout=2)
-        except (psutil.Error, OSError):
-            incomplete = True
-            alive = found
-        incomplete |= bool(alive)
-    require(not incomplete, "Worker cleanup incomplete after stop request.")
 
 
 def drain_stderr(stream, stats):
@@ -359,12 +400,13 @@ def verify(observed, model, expect, work, *, capture=None):
             missing = sorted(set(rule.get("columns", [])) - set(meta["columns"]))
             item["rows"] = meta["rows"]
             item["column_count"] = len(meta["columns"])
-            if meta["rows"] < rule.get("min_rows", 1):
+            if missing:
+                item["message"] = "Missing output columns: " + ", ".join(missing)
+            elif meta["rows"] < rule.get("min_rows", 1):
+                item["reason"] = "min_rows"
                 item["message"] = (
                     f"Expected at least {rule.get('min_rows', 1)} rows, found {meta['rows']}."
                 )
-            elif missing:
-                item["message"] = "Missing output columns: " + ", ".join(missing)
             else:
                 item["passed"] = True
         checks.append(item)
@@ -407,7 +449,7 @@ def run(
     worker = Path(__file__).with_name("_worker.py").resolve()
     cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(worker), str(folder)]
     start = time.monotonic()
-    proc = subprocess.Popen(
+    proc, job = start_worker(
         cmd,
         cwd=work,
         env=env,
@@ -416,7 +458,6 @@ def run(
         stderr=subprocess.PIPE,
         start_new_session=(os.name == "posix"),
     )
-    job = job_guard(proc)
     stats = {"bytes": 0}
     reader = threading.Thread(target=drain_stderr, args=(proc.stderr, stats), daemon=True)
     reader.start()
@@ -439,6 +480,7 @@ def run(
         except Problem as exc:
             cleanup_error = str(exc)
     duration = round(time.monotonic() - start, 3)
+    resource = {"memory_budget": {"limit_mib": None, "status": "not_enforced"}}
     if cleanup_error and not (timed_out or proc.returncode or not (folder / "observed.json").is_file()):
         dump(folder / "stderr.log", {"return_code": proc.returncode, "stderr": stats.copy()})
         return {
@@ -447,10 +489,11 @@ def run(
             "return_code": proc.returncode,
             "error": cleanup_error,
             "cleanup_incomplete": True,
+            **resource,
         }
     if timed_out or proc.returncode or not (folder / "observed.json").is_file():
         if timed_out:
-            error = {"error": "TimeoutExpired", "timeout": timeout}
+            error = {"error": "TimeoutExpired", "timeout": timeout, "unverified": True}
         elif (folder / "failure.json").is_file():
             error = load(folder / "failure.json")
         else:
@@ -462,7 +505,13 @@ def run(
         if cleanup_error:
             error["cleanup"] = cleanup_error
         dump(folder / "stderr.log", {"return_code": proc.returncode, "stderr": stats.copy()})
-        return {"passed": False, "elapsed_s": duration, "return_code": proc.returncode, **error}
+        return {
+            "passed": False,
+            "elapsed_s": duration,
+            "return_code": proc.returncode,
+            **resource,
+            **error,
+        }
     obs = load(folder / "observed.json", 4_000_000)
     checks = verify(obs, model, expect, work, capture=capture)
     values = {}
@@ -475,6 +524,7 @@ def run(
                 name = rule["variable"]
                 values["variable:" + name] = obs["tables"][name]
     return {
+        **resource,
         **({"tables": values} if capture is not None else {}),
         "passed": all(c["passed"] for c in checks),
         "elapsed_s": duration,

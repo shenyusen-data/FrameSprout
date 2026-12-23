@@ -8,7 +8,9 @@
 
 ## 0.4.x · 从补数据到数值回归
 
-当前源码为 0.4.1 修复候选，公开下载链接仍指向已发布的 v0.4.0；下文涉及 0.4.1 的修复行为使用当前源码或对应构建。
+**版本选择：** 本工作区为 **v0.4.2 本地开发版，未发布**。公开稳定版是 [v0.4.0](https://github.com/shenyusen-data/FrameSprout/releases/tag/v0.4.0)；[v0.4.1 预发布](https://github.com/shenyusen-data/FrameSprout/releases/tag/v0.4.1) 是单独的历史构建，不包含本轮改动。下面的 v0.4.0 下载链接适合需要稳定版的用户。
+
+Windows EXE 只提供仓库模式，不提供本地数值回归命令。要使用本轮的 `record / pin / verify`，请从此工作区本地安装 Python CLI；运行 Notebook 需要 `.[notebook]`，运行脚本需要 `.[runner]` 及脚本自身依赖。下载预发布时请在同一发布页用 `SHA256SUMS.txt` 核对相应手动上传的文件；GitHub 自动生成的 “Source code (zip/tar.gz)” 不是那份手动打包的源码包。
 
 | 你想回答的问题 | 怎么用 | 得到什么 |
 | --- | --- | --- |

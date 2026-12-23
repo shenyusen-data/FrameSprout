@@ -8,12 +8,13 @@ import io
 import json
 import os
 import tempfile
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
 from .analyze import Analyzer
 from .generate import accepts, save_samples, synthesize
-from .model import Problem, contained, dump, name_ok, require
+from .model import Problem, contained, dump, load, name_ok, require
 from .report import ai_handoff
 from .scenarios import csv_bytes
 from .semantics import LABELS
@@ -21,6 +22,8 @@ from .snapshot import MIB, Snapshot
 from .snapshot_paths import SnapshotPaths
 
 CHECKPOINT_LIMIT = 8_000_000
+AUDIT_PROGRESS = "audit-progress.json"
+MAX_AUDIT_FINDINGS = 32
 
 
 def _checkpoint_bytes(report, completed, total, stage, limit=CHECKPOINT_LIMIT):
@@ -90,19 +93,58 @@ def _checkpoint_bytes(report, completed, total, stage, limit=CHECKPOINT_LIMIT):
     return raw
 
 
-def _write_checkpoint(path, report, completed, total, stage):
-    raw = _checkpoint_bytes(report, completed, total, stage)
+def _replace_progress(path, raw, delays=()):
+    """Publish a complete small progress record, leaving the last good record on failure."""
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(raw)
-        os.replace(temporary, path)
+        for delay in (*delays, None):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
     except BaseException:
         try:
             os.unlink(temporary)
         except OSError:
             pass
         raise
+
+
+def _write_checkpoint(path, report, completed, total, stage):
+    raw = _checkpoint_bytes(report, completed, total, stage)
+    _replace_progress(path, raw, (0.02, 0.04, 0.08))
+
+
+def write_audit_progress(folder, count):
+    # No replay values, paths, or finding details. At most one no-retry write per completed group.
+    raw = json.dumps({"schema": 1, "confirmed_groups": count}, separators=(",", ":")).encode("ascii")
+    try:
+        _replace_progress(folder / AUDIT_PROGRESS, raw)
+    except OSError:
+        pass  # Optional telemetry must not terminate audit or spend its deadline retrying.
+
+
+def read_audit_progress(folder):
+    """A lower bound from this run, not an audit result; ignore stale-format or incomplete data."""
+    try:
+        data = load(folder / AUDIT_PROGRESS, 128)
+    except (Problem, OSError):
+        return None
+    count = data.get("confirmed_groups")
+    if (
+        set(data) == {"schema", "confirmed_groups"}
+        and type(data["schema"]) is int
+        and data["schema"] == 1
+        and type(count) is int
+        and 1 <= count <= MAX_AUDIT_FINDINGS
+    ):
+        return count
+    return None
 
 
 def locate(snapshot, entry, table, paths=None):

@@ -11,7 +11,13 @@ from .generate import synthesize
 from .model import Problem, require
 from .probe_replay import observe
 from .regression import environment_info, ordered_changes
-from .repo_engine import analyze_entry, canonical_path, prepare_entries
+from .repo_engine import (
+    MAX_AUDIT_FINDINGS,
+    analyze_entry,
+    canonical_path,
+    prepare_entries,
+    write_audit_progress,
+)
 from .scenarios import buffers, cases, fingerprints, input_id, prefix, save_bytes
 from .snapshot import Snapshot
 from .snapshot_paths import SnapshotPaths
@@ -192,7 +198,7 @@ class Audit:
         return observe(t, data, ordered)
 
     def evidence(self, item, data, control=None):
-        require(len(self.findings) < 32, "达到证据数量上限。")
+        require(len(self.findings) < MAX_AUDIT_FINDINGS, "达到证据数量上限。")
         size = sum(map(len, data.values())) + sum(map(len, (control or {}).values()))
         require(self.stored + size <= 8_000_000, "达到证据字节上限。")
         sub = f"evidence/{len(self.findings) + 1:02d}"
@@ -203,6 +209,7 @@ class Audit:
             save_bytes(self.folder / sub / "control", control)
         self.stored += size
         self.findings.append(item)
+        write_audit_progress(self.folder, len(self.findings))
 
     @staticmethod
     def risk(before, after, change):

@@ -7,13 +7,24 @@ from pathlib import Path
 
 from framesprout import __version__
 from framesprout.cli import configure_output, run_dir
-from framesprout.gui import main, report_file, result_text
 from framesprout.model import Problem
 from framesprout.repository import desktop_arguments, open_report, run_repository, write_run_log
 
 
+def main():
+    from framesprout.gui import main as start_gui
+
+    return start_gui()
+
+
 def _redirected_streams():
     """A windowed build can still be launched with redirected console pipes."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            try:
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         return
     import ctypes
@@ -69,6 +80,8 @@ def _show_result(args, result):
         if getattr(args, "json", False):
             stream.write(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")
         else:
+            from framesprout.gui import result_text
+
             stream.write(result_text(result) + "\n")
         stream.flush()
     except (OSError, UnicodeError, TypeError, ValueError):
@@ -107,6 +120,8 @@ def entry(argv=None):
         _early_failure(root, result)
     _show_result(args, result)
     if getattr(args, "open", False) and result.get("run"):
+        from framesprout.gui import report_file
+
         path = report_file(root, result["run"])
         if path is not None:
             try:
