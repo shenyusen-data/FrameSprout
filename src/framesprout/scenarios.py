@@ -66,9 +66,13 @@ class Change:
         # A synthesized foreign key may alias the other side. Mutate only one copy.
         table = {k: list(v) for k, v in frames[self.file].items()}
         if self.kind == "duplicate":
+            if not table or any(not col for col in table.values()):
+                return frames
             for col in table.values():
                 col.append(col[0])
         else:
+            if not table.get(self.column):
+                return frames
             table[self.column][0] = self.value
         return {**frames, self.file: table}
 
@@ -101,9 +105,15 @@ def cases(model, frames, *, extra_filters=()):
                 yield item
 
     def mutations():
+        def has_rows(file):
+            table = frames.get(file, {})
+            return bool(table) and all(table.values())
+
         for left, right in model.joins:
             for target, other in ((left, right), (right, left)):
                 file, field = target
+                if not has_rows(file):
+                    continue
                 yield Change("duplicate", file, field)
                 new = unmatched(model.column(target), frames[file][field] + frames[other[0]][other[1]])
                 if new is not None:
@@ -111,10 +121,11 @@ def cases(model, frames, *, extra_filters=()):
         filters = [*model.filters, *extra_filters]
         for rule in filters:
             file, field = rule["file"], rule["column"]
-            if field not in frames.get(file, {}):
+            column = frames.get(file, {}).get(field)
+            if not column:
                 continue
             for value in rule["values"][:3]:
-                if value != frames[file][field][0]:
+                if value != column[0]:
                     yield Change("boundary", file, field, value, rule.get("at", ""))
                 if type(value) in (float, int) and model.sources[file].cols[field].kind in (
                     "integer",
@@ -122,15 +133,16 @@ def cases(model, frames, *, extra_filters=()):
                 ):
                     step = 1 if model.sources[file].cols[field].kind == "integer" else 0.01
                     for near in (value - step, value + step):
-                        if near != frames[file][field][0]:
+                        if near != column[0]:
                             yield Change("near", file, field, near, rule.get("at", ""))
         for file in sorted(frames):
-            if not any(file in (a[0], b[0]) for a, b in model.joins):
+            if not any(file in (a[0], b[0]) for a, b in model.joins) and has_rows(file):
                 yield Change("duplicate", file)
         fields = [
             (file, field, model.sources[file].cols[field])
             for file in sorted(frames)
             for field in sorted(frames[file])
+            if frames[file][field]
         ]
 
         def priority(item):

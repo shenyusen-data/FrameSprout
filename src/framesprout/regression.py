@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import re
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from itertools import islice
-from pathlib import Path
 
 from . import __version__
 from .analyze import analyze
@@ -22,7 +22,7 @@ from .config import (
     validate_hints,
 )
 from .generate import synthesize
-from .model import Problem, contained, dump, link, load, relpath, require
+from .model import Problem, contained, dump, existing_run, link, load, relpath, require
 from .runner import run
 from .scenarios import Change, buffers, cases, digest, fingerprints, read_inputs, save_bytes
 from .values import compare_tables, validate
@@ -37,7 +37,9 @@ class Difference(Exception):
 
 def add_parsers(sub):
     record = sub.add_parser(
-        "record", help="Stage candidate value tests for a reviewed local script or notebook."
+        "record",
+        help="Stage candidate value tests for a reviewed local script or notebook.",
+        allow_abbrev=False,
     )
     record.add_argument("entry")
     record.add_argument("--hints")
@@ -56,14 +58,18 @@ def add_parsers(sub):
     )
     record.add_argument("--atol", type=float, default=0.0, help="Absolute numeric tolerance.")
     pin = sub.add_parser(
-        "pin", help="Save selected results and exact inputs after review. Never overwrites."
+        "pin",
+        help="Save selected results and exact inputs after review. Never overwrites.",
+        allow_abbrev=False,
     )
     pin.add_argument("run", help="A record run under .framesprout/runs/.")
     pin.add_argument(
         "--case", action="append", default=[], help="Select a case ID. Default: all stable cases."
     )
     verify = sub.add_parser(
-        "verify", help="Repeat every approved value test and compare complete small outputs."
+        "verify",
+        help="Repeat every approved value test and compare complete small outputs.",
+        allow_abbrev=False,
     )
     for cmd in (pin, verify):
         cmd.add_argument("--suite", default=SUITE)
@@ -129,6 +135,18 @@ def check_suite(suite):
     )
     config = suite.get("config")
     validate_config(config)
+    source = suite.get("source")
+    environment = suite.get("environment")
+    require(
+        isinstance(source, dict)
+        and set(source) == {config["entry"], *config["include"]}
+        and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in source.values()),
+        "Invalid baseline source fingerprints.",
+    )
+    require(
+        isinstance(environment, dict) and all(isinstance(v, str) for v in environment.values()),
+        "Invalid baseline environment.",
+    )
     outputs = {
         ("file:" + x["file"] if "file" in x else "variable:" + x["variable"]) for x in config["expect"]
     }
@@ -145,8 +163,13 @@ def check_suite(suite):
             isinstance(case.get("expected"), dict) and set(case["expected"]) == outputs,
             "Expected outputs changed.",
         )
-        for table in case["expected"].values():
+        for label, table in case["expected"].items():
             validate(table)
+            if label.startswith("file:"):
+                require(
+                    all(isinstance(v, str) for row in table["rows"] for v in row),
+                    "CSV baseline lost field spelling. Review the output and record a new suite.",
+                )
             require(
                 table["ordered"] == config["capture"]["ordered"]
                 and (not config["capture"]["keys"] or table["keys"] == config["capture"]["keys"]),
@@ -172,27 +195,37 @@ def decode_case(case, config):
             and isinstance(text, str),
             "Invalid fixture encoding.",
         )
-        data[name] = text.encode(encoding)
+        raw = text.encode(encoding)
+        if encoding == "utf-8-sig" and digest(raw) != case["sha256"][name]:
+            # This decoder also accepts files without a BOM, but its encoder
+            # always adds one. Test the only other representation; the full
+            # fingerprint comparison below must still pass for every input.
+            raw = raw.removeprefix(codecs.BOM_UTF8)
+        data[name] = raw
     require(fingerprints(data) == case["sha256"], "Input fingerprint mismatch. Review the saved CSV.")
     require(sum(map(len, data.values())) <= 4_000_000, "One sample exceeds 4 MB.")
     return data
 
 
+def check_legacy_target(suite, root, model=None):
+    config = suite["config"]
+    if (
+        suite["environment"].get("framesprout") == "0.4.0"
+        and config["include"]
+        and "expect" not in config["hints"]
+    ):
+        entry = config["entry"]
+        model = model or analyze(
+            contained(root, entry), entry, config["hints"], include=config["include"]
+        )
+        require(
+            config["expect"] == model.default_expect(),
+            "The old --include baseline may target the input. Review the result and record a new suite.",
+        )
+
+
 def pin(args, root, report):
-    raw = Path(args.run)
-    require(
-        not raw.is_absolute()
-        and len(raw.parts) == 3
-        and raw.parts[:2] == (".framesprout", "runs")
-        and re.fullmatch("[A-Za-z0-9_-]+", raw.name),
-        "Choose a local record run.",
-    )
-    folder = root / raw
-    require(
-        not any(link(p) for p in (folder, folder.parent, folder.parent.parent))
-        and folder.resolve().parent == root / ".framesprout" / "runs",
-        "Invalid record directory.",
-    )
+    folder = existing_run(root, args.run)
     source = load(folder / "report.json", BUDGET)
     require(
         source.get("action") == "record" and source.get("status") == "ready",
@@ -204,6 +237,7 @@ def pin(args, root, report):
         digest(path.read_bytes()) == source.get("candidate_sha256"), "Candidate changed. Record again."
     )
     config = check_suite(suite)
+    check_legacy_target(suite, root)
     require(
         source_hashes(root, config) == suite["source"], "Code changed since recording. Record again."
     )
@@ -244,15 +278,16 @@ def ordered_changes(model, frames, n):
 def prepare(args, root):
     entry = relpath(args.entry, (".py", ".ipynb"))
     hints = validate_hints(load(contained(root, args.hints))) if args.hints else {}
-    model = analyze(contained(root, entry), entry, hints)
+    include = checked_includes(args.include)
+    model = analyze(contained(root, entry), entry, hints, include=include)
     require(not model.blocked, "Input could not be inferred. Run scan to review the missing fields.")
     config = {
         "entry": entry,
         "hints": hints,
         "schema": model.schema(),
         "mode": "trusted",
-        "include": checked_includes(args.include),
-        "expect": hints.get("expect", model.default_expect()),
+        "include": include,
+        "expect": hints.get("expect", model.default_expect(min_rows=0)),
         "capture": {"keys": args.key, "ordered": args.ordered},
         "atol": args.atol,
         "rows": positive(args.rows, "rows", 1000),
@@ -282,8 +317,12 @@ def differences(expected, actual, atol):
     return {k: compare_tables(expected[k], actual[k], atol) for k in sorted(expected)}
 
 
-def repeat(root, work, model, config, data, timeout):
+def repeat(root, work, model, config, data, timeout, *, verifying=False):
     observations = []
+    failed = []
+    capture = dict(config["capture"])
+    if verifying:
+        capture["allow_missing_keys"] = True
     for attempt in (work, work / "repeat"):
         save_bytes(attempt / "samples", data)
         result = run(
@@ -293,7 +332,7 @@ def repeat(root, work, model, config, data, timeout):
             config["expect"],
             timeout,
             config["include"],
-            capture=config["capture"],
+            capture=capture,
         )
         if not result["passed"]:
             checks = result.get("checks")
@@ -303,16 +342,23 @@ def repeat(root, work, model, config, data, timeout):
                     for item in checks
                     if not item["passed"]
                 ]
-                raise Difference("Saved output expectations no longer hold: " + " / ".join(failed))
+                if any(item.get("unverified") for item in checks):
+                    raise Problem(" / ".join(failed))
+                observations.append(result)
+                continue
             failure = result.get("error", "Required CSV or output assertion not satisfied.")
             where = " ".join(
                 f"{k}={result[k]}"
-                for k in ("cell", "line", "module", "column", "timeout")
+                for k in ("cell", "line", "module", "column", "timeout", "return_code", "diagnostic")
                 if k in result
             )
             raise Problem(f"{failure} {where}".strip())
         observations.append(result)
-    stable = differences(observations[0]["tables"], observations[1]["tables"], 0)
+    first, second = observations
+    if not first["passed"] or not second["passed"]:
+        require(first.get("checks") == second.get("checks"), "Repeated executions disagree.")
+        raise Difference("Saved output expectations no longer hold: " + " / ".join(failed))
+    stable = differences(first["tables"], second["tables"], 0)
     require(all(v["status"] == "same" for v in stable.values()), "Repeated executions disagree.")
     return observations[0]
 
@@ -348,7 +394,13 @@ def exercise(args, root, folder, report):
         report.update(
             suite=args.suite, baseline_source=suite["source"], baseline_environment=suite["environment"]
         )
-        model = analyze(contained(root, config["entry"]), config["entry"], config["hints"])
+        model = analyze(
+            contained(root, config["entry"]),
+            config["entry"],
+            config["hints"],
+            include=config["include"],
+        )
+        check_legacy_target(suite, root, model)
         drift = compare(compatible_inputs(config["schema"]), compatible_inputs(model.schema()))
         if drift:
             with (folder / "schema.diff").open("x", encoding="utf8") as f:
@@ -369,7 +421,7 @@ def exercise(args, root, folder, report):
             "Reduce --rows or --cases.",
         )
         try:
-            obs = repeat(root, folder / cid, model, config, data, timeout)
+            obs = repeat(root, folder / cid, model, config, data, timeout, verifying=not recording)
             row["merge_rows"] = obs["merge_rows"]
             if recording:
                 case = {
@@ -468,10 +520,16 @@ def command(args, root):
         print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     else:
         print(f"FrameSprout {__version__} · {args.action} · {report['status'].upper()}")
+        if (
+            "baseline_source" in report
+            and "source" in report
+            and report["source"] != report["baseline_source"]
+        ):
+            print("源码与记录时不同，复测检查的是输出。")
         for row in report["cases"]:
             print(row["id"], row["change"].get("kind"), row["status"], row.get("reason", ""))
             for label, diff in row.get("results", {}).items():
-                print("  ", label, diff["status"], diff.get("count", ""))
+                print("  ", label, diff["status"], diff.get("count", ""), diff.get("reason", ""))
         if "error" in report:
             print(report["error"])
         if folder:

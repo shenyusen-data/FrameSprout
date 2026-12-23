@@ -15,7 +15,7 @@ import zipfile
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from .model import Problem, relpath, require
+from .model import Problem, check_cancelled, relpath, require
 
 MIB = 1024 * 1024
 MAX_BYTES = 40 * MIB
@@ -47,7 +47,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise Problem("仓库地址发生跳转，请使用 GitHub 上最新的仓库地址。")
 
 
-def download(url):
+def download(url, cancel=None):
+    check_cancelled(cancel)
     opener = urllib.request.build_opener(NoRedirect())
     request = urllib.request.Request(
         url, headers={"User-Agent": "FrameSprout/0.4", "Accept": "application/zip"}
@@ -59,6 +60,7 @@ def download(url):
             require(not size or int(size) <= MAX_BYTES, "仓库快照超过 40 MiB，请选用精简仓库。")
             data = bytearray()
             while True:
+                check_cancelled(cancel)
                 require(time.monotonic() < end, "仓库下载超过 60 秒。")
                 block = response.read(65536)
                 if not block:

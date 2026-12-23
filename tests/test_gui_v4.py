@@ -1,11 +1,15 @@
 import argparse
-import tkinter as tk
 from types import SimpleNamespace
 
 import pytest
 
 from framesprout import gui
 from framesprout.model import Problem
+
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 
 URL = "https://github.com/org/repo"
 
@@ -44,10 +48,12 @@ def legacy_text(result):
     )
 
 
-def test_legacy_arguments_and_result_text_remain_compatible():
-    archive_args = gui.arguments(archive="snapshot.zip")
+def test_legacy_arguments_and_result_text_remain_compatible(tmp_path):
+    snapshot = tmp_path / "snapshot.zip"
+    snapshot.write_bytes(b"PK")
+    archive_args = gui.arguments(archive=str(snapshot))
     assert archive_args.action == "repo"
-    assert archive_args.archive == "snapshot.zip"
+    assert archive_args.archive == str(snapshot)
     assert archive_args.address is None
 
     url_args = gui.arguments(URL)
@@ -94,7 +100,12 @@ def test_legacy_arguments_and_result_text_remain_compatible():
         ),
     ],
 )
-def test_arguments_build_exact_v4_flags(monkeypatch, kwargs, expected):
+def test_arguments_build_exact_v4_flags(monkeypatch, tmp_path, kwargs, expected):
+    monkeypatch.chdir(tmp_path)
+    if kwargs.get("archive"):
+        (tmp_path / kwargs["archive"]).write_bytes(b"PK")
+    if kwargs.get("base_archive"):
+        (tmp_path / kwargs["base_archive"]).write_bytes(b"PK")
     calls = []
 
     class Recorder:
@@ -107,7 +118,10 @@ def test_arguments_build_exact_v4_flags(monkeypatch, kwargs, expected):
     assert calls == [expected]
 
 
-def test_arguments_are_accepted_by_future_cli_shape(monkeypatch):
+def test_arguments_are_accepted_by_future_cli_shape(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "new.zip").write_bytes(b"PK")
+    (tmp_path / "old.zip").write_bytes(b"PK")
     monkeypatch.setattr(gui, "parser", future_parser)
 
     archived = gui.arguments(archive="new.zip", base_archive="old.zip")
@@ -132,7 +146,10 @@ def test_arguments_are_accepted_by_future_cli_shape(monkeypatch):
         {"address": URL, "base_ref": "x/../bad"},
     ],
 )
-def test_arguments_reject_conflicting_v4_inputs(monkeypatch, kwargs):
+def test_arguments_reject_conflicting_v4_inputs(monkeypatch, tmp_path, kwargs):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "new.zip").write_bytes(b"PK")
+    (tmp_path / "old.zip").write_bytes(b"PK")
     monkeypatch.setattr(gui, "parser", future_parser)
     with pytest.raises(Problem):
         gui.arguments(**kwargs)
@@ -245,6 +262,8 @@ def test_result_text_and_history_summaries_cover_audit_states():
 
 @pytest.fixture
 def root():
+    if tk is None:
+        pytest.skip("Tk/Tcl is unavailable")
     try:
         widget = tk.Tk()
     except tk.TclError as exc:
@@ -331,7 +350,7 @@ def test_single_url_runs_legacy_flow_and_opens_report(root, tmp_path, monkeypatc
     opened = []
     captured = []
 
-    def fake_run(args, workspace, progress):
+    def fake_run(args, workspace, progress, cancel=None):
         captured.append(args)
         progress("正在检查仓库")
         run_dir = workspace / "runs" / "demo"
@@ -369,7 +388,7 @@ def test_demo_and_single_zip_keep_old_entrypoints(root, tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "parser", future_parser)
     captured = []
 
-    def fake_run(args, workspace, progress):
+    def fake_run(args, workspace, progress, cancel=None):
         captured.append(args)
         return sample_result(), 0
 
@@ -420,7 +439,7 @@ def test_url_refs_and_skip_history_update_arguments_and_audit_panel(root, tmp_pa
         }
     )
 
-    def fake_run(args, workspace, progress):
+    def fake_run(args, workspace, progress, cancel=None):
         captured.append(args)
         return result, 0
 
@@ -464,7 +483,7 @@ def test_compare_two_local_zips_and_cancel(root, tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "parser", future_parser)
     captured = []
 
-    def fake_run(args, workspace, progress):
+    def fake_run(args, workspace, progress, cancel=None):
         captured.append(args)
         return sample_result(), 0
 

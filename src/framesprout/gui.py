@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import queue
+import re
+import sys
 import threading
 from pathlib import Path
 
 from . import __version__
 from .cli import parser
-from .model import Problem
+from .model import Problem, contained, existing_run
 from .repository import open_report, run_repository
 from .snapshot import github_url
 
@@ -23,6 +25,7 @@ BORDER = "#dce6df"
 SOFT = "#e8f1eb"
 ERROR = "#944727"
 WARN = "#8e511e"
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 HISTORY_LABELS = {
     "skipped": "已跳过",
@@ -64,10 +67,14 @@ def arguments(
     base_ref = str(base_ref or "").strip()
 
     if archive:
+        if not Path(archive).is_file():
+            raise Problem("当前 ZIP 不存在或不是文件，请重新选择。")
         if ref:
             raise Problem("本地 ZIP 无需指定当前 ref。")
         if base_ref:
             raise Problem("两份本地 ZIP 对照请选择旧版 ZIP，而不是填写旧版 ref。")
+        if base_archive and not Path(base_archive).is_file():
+            raise Problem("旧版 ZIP 不存在或不是文件，请重新选择。")
         argv = ["repo", "--archive", archive]
         if base_archive:
             argv += ["--base-archive", base_archive]
@@ -196,21 +203,74 @@ def _sentence(text):
     return text if text.endswith(("。", "！", "？")) else text + "。"
 
 
+def _safe_detail(value, limit=600):
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _CONTROL.sub("", text).strip()
+    raw = text.encode("utf-8", "ignore")
+    if len(raw) <= limit:
+        return raw.decode("utf-8", "ignore")
+    raw = raw[:limit]
+    return raw.decode("utf-8", "ignore") + "…"
+
+
+def report_file(workspace, run):
+    """Only open a report inside a known run, without following links."""
+    if not isinstance(run, str) or not run or len(run) > 512:
+        return None
+    try:
+        workspace = Path(workspace).resolve()
+        # Older desktop callers used runs/<id> relative to their workspace.
+        if re.fullmatch(r"runs/[A-Za-z0-9_-]+", run):
+            folder = contained(workspace, run)
+        else:
+            folder = existing_run(workspace, run, "repository")
+        target = contained(folder, "report.html")
+        return target if target.is_file() else None
+    except (OSError, Problem, RuntimeError, ValueError):
+        return None
+
+
+def _message_box(message):
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, message, "FrameSprout", 0x10)
+    except Exception:
+        pass
+
+
+def _startup_error(message):
+    stream = sys.stderr
+    if stream is not None:
+        try:
+            stream.write(message + "\n")
+            stream.flush()
+            return
+        except (OSError, UnicodeError):
+            pass
+    _message_box(message)
+
+
 def result_text(result):
-    if result.get("error"):
+    timed_out = bool(result.get("timed_out"))
+    if result.get("error") and not timed_out:
         return result["error"]
     n = len(result.get("entries", []))
     passed = result.get("counts", {}).get("replayed", 0)
     partial = result.get("counts", {}).get("partial", 0)
     deferred = result.get("inventory", {}).get("deferred", 0)
+    missing = result.get("missing", 0)
+    generated = result.get("generated", 0)
     scope = f"另有 {deferred} 个候选未处理。" if deferred else ""
     base = (
         f"共处理 {n} 个入口，回放通过 {passed} 个，部分完成 {partial} 个。{scope}"
-        f"发现 {result['missing']} 份缺失输入，生成 {result['generated']} 份样本。"
+        f"发现 {missing} 份缺失输入，生成 {generated} 份样本。"
     )
     summary = audit_summary(result)
     if summary is None:
-        return base
+        return (result["error"] + base) if timed_out and result.get("error") else base
     audit = f"待复核 {summary['findings']} 处。{comparison_text(summary)}。"
     if not summary["findings"] and summary["changes"]:
         audit = f"待复核 0 处。观察到 {summary['changes']} 次单输入扰动改变了数值结果。" + (
@@ -221,7 +281,8 @@ def result_text(result):
         audit += _sentence(history)
     elif summary["reason"]:
         audit += _sentence("对照说明：" + summary["reason"])
-    return base + audit
+    body = base + audit
+    return (result["error"] + body) if timed_out and result.get("error") else body
 
 
 class Window:
@@ -234,9 +295,14 @@ class Window:
         self.events = queue.Queue()
         self.report = None
         self.running = False
+        self._poll_id = None
+        self._closed = False
+        self._worker = None
+        self._cancel = None
         self._wrap_labels = []
         self._wrap_width = None
         root.title("FrameSprout  ·  GitHub 仓库试跑")
+        root.protocol("WM_DELETE_WINDOW", self.close)
         root.configure(bg=BG)
         root.resizable(True, True)
         font = "Microsoft YaHei UI" if os.name == "nt" else "TkDefaultFont"
@@ -380,8 +446,11 @@ class Window:
         self.compare_zip = button(compare_actions, "对比两份本地 ZIP…", self.compare_zips)
         self.compare_zip.pack(side="right")
 
+        self.status = label(outer, "", 9, MUTED, True)
+        self.status.pack(fill="x")
         self.info = label(outer, "等待输入仓库地址", 10, wrap=True)
-        self.info.pack(fill="x", pady=(0, 7))
+        self.info.pack(fill="x", pady=(0, 4))
+        self.detail = label(outer, "", 9, ERROR, wrap=True)
         self.audit_panel = tk.Frame(
             outer,
             bg=SOFT,
@@ -439,6 +508,31 @@ class Window:
         for widget, padding in self._wrap_labels:
             widget.configure(wraplength=max(180, wrap - padding))
 
+    def _set_detail(self, text):
+        detail = _safe_detail(text) if text else ""
+        self.detail.configure(text=detail)
+        if detail:
+            if not self.detail.winfo_manager():
+                self.detail.pack(fill="x", pady=(0, 7))
+        elif self.detail.winfo_manager():
+            self.detail.pack_forget()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._cancel is not None:
+            self._cancel.set()
+        worker = self._worker
+        if self._poll_id is not None:
+            self.root.after_cancel(self._poll_id)
+            self._poll_id = None
+        self.progress.stop()
+        self.root.destroy()
+        join = getattr(worker, "join", None)
+        if callable(join) and worker is not threading.current_thread():
+            join(timeout=2.0)
+
     def select_all(self, event):
         widget = getattr(event, "widget", self.entry)
         widget.selection_range(0, "end")
@@ -474,6 +568,12 @@ class Window:
     def start(self, archive="", base_archive=""):
         if self.running:
             return
+        self.report = None
+        self.view.configure(state="disabled")
+        self.files.configure(state="disabled")
+        self.progress.configure(mode="determinate", value=0)
+        self._set_detail("")
+        self._clear_audit()
         try:
             if archive:
                 args = arguments(archive=archive, base_archive=base_archive)
@@ -486,27 +586,37 @@ class Window:
                 )
         except Problem as exc:
             self.info.configure(text=str(exc), fg=ERROR)
+            self.status.configure(text="未开始", fg=ERROR)
             return
         self.running = True
-        self.report = None
-        self._clear_audit()
+        self.status.configure(text="处理中", fg=MUTED)
         for widget in self._inputs:
             widget.configure(state="disabled")
-        self.view.configure(state="disabled")
-        self.files.configure(state="disabled")
         self.info.configure(text="正在准备…", fg=GREEN)
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
-        threading.Thread(target=self.work, args=(args,), daemon=True).start()
-        self.root.after(120, self.poll)
+        cancel = threading.Event()
+        worker = threading.Thread(target=self.work, args=(args, cancel), daemon=True)
+        self._cancel = cancel
+        self._worker = worker
+        worker.start()
+        self._poll_id = self.root.after(120, self.poll)
 
-    def work(self, args):
+    def work(self, args, cancel=None):
         try:
             self.workspace.mkdir(exist_ok=True, parents=True)
-            result, code = run_repository(args, self.workspace, self.events.put)
+            result, code = run_repository(args, self.workspace, self.events.put, cancel)
             self.events.put((result, code))
         except Exception as exc:
-            self.events.put(({"error": f"无法完成处理（{type(exc).__name__}），请检查磁盘和网络。"}, 2))
+            self.events.put(
+                (
+                    {
+                        "error": f"无法完成处理（{type(exc).__name__}），请检查磁盘和网络。",
+                        "detail": _safe_detail(str(exc)),
+                    },
+                    2,
+                )
+            )
 
     def _clear_audit(self):
         if self.audit_panel.winfo_manager():
@@ -537,38 +647,62 @@ class Window:
                 self.audit_history.pack_forget()
             self.audit_history.configure(text="")
         if not self.audit_panel.winfo_manager():
-            self.audit_panel.pack(fill="x", pady=(0, 10), after=self.info)
+            anchor = self.detail if self.detail.winfo_manager() else self.info
+            self.audit_panel.pack(fill="x", pady=(0, 10), after=anchor)
 
     def poll(self):
+        self._poll_id = None
+        if self._closed:
+            return
         while not self.events.empty():
             ev = self.events.get()
             if isinstance(ev, str):
-                self.info.configure(text=ev)
+                self.info.configure(text=_safe_detail(ev, 300))
                 continue
             result, code = ev
             self.progress.stop()
-            self.progress.configure(mode="determinate", value=100 if not code else 0)
+            if code == 0:
+                color, label, progress = GREEN, "已完成", 100
+            elif code == 1:
+                color, label, progress = WARN, "需要复核", 50
+            else:
+                color, label, progress = ERROR, "未完成", 0
+            self.progress.configure(mode="determinate", value=progress)
             self.running = False
-            self.info.configure(text=result_text(result), fg=GREEN if not code else WARN)
+            self._worker = None
+            self._cancel = None
+            self.status.configure(text=label, fg=color)
+            self.info.configure(text=result_text(result), fg=color)
+            self._set_detail(result.get("detail", "") if isinstance(result, dict) else "")
             self._show_audit(result)
             for widget in self._inputs:
                 widget.configure(state="normal")
-            if result.get("run"):
-                self.report = self.workspace / result["run"] / "report.html"
-                if self.report.is_file():
+            self.report = None
+            if isinstance(result, dict) and result.get("run"):
+                path = report_file(self.workspace, result["run"])
+                if path is not None:
+                    self.report = path
                     self.view.configure(state="normal")
                     self.files.configure(state="normal")
                     self.view_report()
+                elif not result.get("detail"):
+                    self._set_detail("报告路径无效、越界或尚未生成。")
+            self._poll_id = None
             return
-        self.root.after(120, self.poll)
+        if not self._closed:
+            self._poll_id = self.root.after(120, self.poll)
 
     def view_report(self):
+        if self.report is None:
+            return
         try:
             open_report(self.report)
         except OSError:
             self.info.configure(text="无法自动打开报告，可点击“查看样本目录”。")
 
     def open_files(self):
+        if self.report is None:
+            return
         try:
             open_report(self.report.parent)
         except OSError:
@@ -576,12 +710,27 @@ class Window:
 
 
 def main():
-    import tkinter as tk
+    try:
+        import tkinter as tk
+    except ImportError:
+        _startup_error(
+            "FrameSprout 无法启动图形界面：当前 Python 未包含 Tcl/Tk（tkinter）。"
+            "请安装带 Tcl/Tk 的 Python，或使用 FrameSprout.exe。"
+        )
+        return 2
 
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        _startup_error(
+            "FrameSprout 无法启动图形界面：Tk 显示环境不可用。"
+            "请安装带 Tcl/Tk 的 Python，或在桌面会话中重试。"
+        )
+        return 2
     Window(root, Path.home() / "FrameSprout")
     root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

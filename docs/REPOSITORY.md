@@ -6,16 +6,20 @@
 
 ### Windows 免安装版
 
-1. 在本机打开 `FrameSprout.exe`。无需事先安装 Python、Git 或 Jupyter。
+1. 在本机打开 `FrameSprout.exe`。无需事先安装 Python、Git 或 Jupyter。单文件构建首次解包和启动可能需要一段时间，请等待窗口出现，不要反复双击。
 2. 粘贴 `https://github.com/shenyusen-data/FrameSprout`，按回车。也可点 **试跑示例**。
 3. 分析完成后，默认浏览器打开本地 HTML。展开“逐步查看计算过程”查看筛选和合并后还剩多少行。点“模拟样本”可下载对应的 CSV。
 4. 点击“查看样本目录”，在 `case-01`、`case-02` 等入口目录中找 `samples` 或 `outputs`。每次运行使用独立目录。断网时可从“选择本地 ZIP”载入已下载的仓库快照。
 
 桌面版只提供受限回放。它从 GitHub 下载公开仓库时需要网络，报告和样本留在本机。默认结果目录为 `~/FrameSprout/.framesprout/runs/`。未签名的本地构建不代表第三方已审核。请核对来源及发行校验值。
 
+0.4.1 及其对应的本地免安装构建支持 `FrameSprout.exe --url <公开仓库地址> --no-history --entry examples/shop/main.py` 或 `FrameSprout.exe --archive <本地ZIP路径> --no-history --json`。未知参数明确拒绝，不进入 GUI；桌面命令行仍只允许受限仓库模式。终端重定向时可输出 UTF-8 JSON，运行日志位于运行目录的 `run.log`。超时会尽可能保留已完成入口与样本，并报告停止阶段；正常结束或超时都会清理本次 worker 的后代进程，关闭正在运行的窗口会请求取消。分享报告时不需要包含临时 `runtime/` 目录内的运行时文件。
+
+**运行中关闭窗口。** 候选 04 会向当前分析发出取消信号。即使无法读取进程内存或没有可选的 psutil，取消也不会失效；两个快照之间、分块下载之间以及启动工作进程前会再次检查。已经进入系统的网络连接或单次阻塞读取不保证瞬时中断；若该调用本身先报错，也可能返回相应的网络或文件错误。尚未开始分析时可以不生成运行目录；已创建的运行目录保留可用的报告和日志。
+
 ### Python 命令行
 
-从源码根目录在虚拟环境中执行 `python -m pip install ".[runner]"`，或者在 Wheel 所在目录安装 `python -m pip install "./framesprout-0.4.0-py3-none-any.whl[runner]"`。需要运行原版 Notebook 时将扩展改为 `[notebook]`。之后可以使用
+从源码根目录在虚拟环境中执行 `python -m pip install ".[runner]"`，或者在本候选的 Wheel 所在目录执行 `python -m pip install "./framesprout-0.4.1-py3-none-any.whl[runner]"`。使用其他版本请换成实际文件名。需要运行原版 Notebook 时将扩展改为 `[notebook]`。之后可以使用
 
 ```sh
 framesprout https://github.com/shenyusen-data/FrameSprout --open

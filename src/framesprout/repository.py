@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -12,9 +13,10 @@ from pathlib import Path
 
 from . import __version__
 from .config import positive, validate_hints
-from .model import Problem, contained, dump, load, require
-from .repo_report import html_report
-from .runner import environment
+from .model import AnalysisCancelled, Problem, check_cancelled, contained, dump, link, load, require
+from .repo_report import STATES, html_report
+from .runner import cleanup_residual, drain_stderr, environment, job_guard
+from .runner import stop as stop_process
 from .snapshot import MAX_BYTES, download, github_url
 
 # Only this constant program and our installation path are passed to Python.
@@ -23,10 +25,19 @@ BOOT = (
     "import sys; sys.path.insert(0,sys.argv[1]); from framesprout.repo_engine import worker; worker()"
 )
 
+TIMEOUT_STANDARD = 90
+TIMEOUT_AUDIT = 120
+DIAGNOSTIC_LIMIT = 1024
+RUN_LOG_LIMIT = 8 * 1024
+CHECKPOINT_LIMIT = 8_000_000
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-def add_parser(sub):
+
+def add_parser(sub, *, allow_trusted=True):
     p = sub.add_parser(
-        "repo", help="Replay public GitHub CSV examples without executing repository Python."
+        "repo",
+        help="Replay public GitHub CSV examples without executing repository Python.",
+        allow_abbrev=False,
     )
     p.add_argument("address", nargs="?", help="Public GitHub repository URL or owner/name.")
     p.add_argument("--archive", help="Use a local repository ZIP instead of the network.")
@@ -48,36 +59,247 @@ def add_parser(sub):
     group = p.add_mutually_exclusive_group()
     group.add_argument("--scan-only", action="store_const", const="scan", dest="mode")
     group.add_argument("--generate-only", action="store_const", const="generate", dest="mode")
-    group.add_argument(
-        "--trusted",
-        action="store_const",
-        const="trusted",
-        dest="mode",
-        help="Actually run one reviewed Python entry using synthetic fixtures. Requires --entry and --ref FULL_COMMIT. NOT a sandbox.",
-    )
+    if allow_trusted:
+        group.add_argument(
+            "--trusted",
+            action="store_const",
+            const="trusted",
+            dest="mode",
+            help="Actually run one reviewed Python entry using synthetic fixtures. Requires --entry and --ref FULL_COMMIT. NOT a sandbox.",
+        )
     p.set_defaults(mode="replay")
 
 
-def monitor(proc, stop, exceeded):
+class _ArgumentErrorParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Problem("命令行参数无效，请检查 --url、--archive 及受限仓库选项。")
+
+
+def desktop_arguments(argv):
+    """Parse the windowed executable's repository-only, non-trusted command line."""
+    tokens = list(argv or ())
+    if not tokens or tokens[0] not in ("--url", "--archive"):
+        raise Problem("桌面命令行只支持 --url 或 --archive 的受限仓库模式。")
+    if any(token == "--trusted" or token.startswith("--trusted=") for token in tokens):
+        raise Problem("桌面命令行只支持受限仓库模式，不接受 --trusted。")
+    if len(tokens) < 2 or tokens[1].startswith("--"):
+        raise Problem("请在 --url 或 --archive 后提供仓库地址或本地 ZIP 路径。")
+    if tokens[0] == "--url":
+        translated = ["repo", tokens[1], *tokens[2:]]
+    else:
+        translated = ["repo", "--archive", tokens[1], *tokens[2:]]
+    parser = _ArgumentErrorParser(prog="FrameSprout", add_help=False, allow_abbrev=False)
+    sub = parser.add_subparsers(dest="action", required=True)
+    add_parser(sub, allow_trusted=False)
+    return parser.parse_args(translated)
+
+
+def _frozen_context():
+    """Keep only validated PyInstaller onefile reuse variables from this process."""
+    if not getattr(sys, "frozen", False):
+        return {}
+    raw_meipass = getattr(sys, "_MEIPASS", "")
+    if not raw_meipass:
+        return {}
+    try:
+        meipass = Path(raw_meipass).resolve(strict=True)
+        home_raw = os.environ.get("_PYI_APPLICATION_HOME_DIR", "")
+        if not home_raw:
+            return {}
+        home = Path(home_raw).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return {}
+    if home != meipass or not home.is_dir():
+        return {}
+    context = {"_PYI_APPLICATION_HOME_DIR": str(home)}
+    try:
+        archive_raw = os.environ.get("_PYI_ARCHIVE_FILE", "")
+        if archive_raw:
+            archive = Path(archive_raw).resolve(strict=True)
+            executable = Path(sys.executable).resolve(strict=True)
+            if archive == executable:
+                context["_PYI_ARCHIVE_FILE"] = str(executable)
+    except (OSError, RuntimeError):
+        pass
+    raw_level = os.environ.get("_PYI_PARENT_PROCESS_LEVEL", "")
+    if re.fullmatch(r"[0-9]{1,6}", raw_level):
+        level = int(raw_level)
+        if level <= 1000:
+            context["_PYI_PARENT_PROCESS_LEVEL"] = str(max(1, level))
+    return context
+
+
+def _isolated_environment(folder):
+    env = environment(folder / "runtime")
+    env.update(_frozen_context())
+    return env
+
+
+def _safe_text(value, limit=600):
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _CONTROL.sub("", text).strip()
+    data = text.encode("utf-8", "ignore")
+    if len(data) <= limit:
+        return data.decode("utf-8", "ignore")
+    return data[:limit].decode("utf-8", "ignore") + "…"
+
+
+def _feed_process(proc, payload):
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+
+def monitor(proc, stop, exceeded, cancel=None):
     try:
         import psutil
-
-        child = psutil.Process(proc.pid)
     except ImportError:
+        psutil = None
+    if psutil is None and cancel is None:
         return
-    except Exception:
+    child = None
+    while not stop.wait(0.12) and proc.poll() is None:
+        if cancel is not None and cancel.is_set():
+            break
+        if psutil is None:
+            continue
+        try:
+            if child is None:
+                child = psutil.Process(proc.pid)
+            rss = child.memory_info().rss
+            for descendant in child.children(recursive=True):
+                try:
+                    rss += descendant.memory_info().rss
+                except (psutil.Error, OSError):
+                    continue
+            if rss > 640 * 1024**2:
+                exceeded.set()
+                break
+        except (psutil.Error, OSError):
+            # Measurement failure is not a cancellation signal. Keep listening.
+            continue
+    else:
         return
     try:
-        while not stop.wait(0.12) and proc.poll() is None:
-            if child.memory_info().rss > 640 * 1024**2:
-                exceeded.set()
-                proc.kill()
-                return
-    except (psutil.Error, OSError):
-        return
+        stop_process(proc)
+    except Problem:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
-def isolated(data, options, folder, base_data=b""):
+def count_from(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _valid_entry(row):
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("entry"), str)
+        and isinstance(row.get("dir"), str)
+        and re.fullmatch(r"case-\d{2}", row["dir"])
+        and isinstance(row.get("status"), str)
+        and isinstance(row.get("inputs"), dict)
+        and all(
+            isinstance(v, dict) and isinstance(v.get("state"), str) and v["state"] in STATES
+            for v in row["inputs"].values()
+        )
+        and isinstance(row.get("generated"), list)
+        and all(isinstance(name, str) for name in row["generated"])
+        and (not row["inputs"] or set(row["generated"]) <= row["inputs"].keys())
+    )
+
+
+def _preserved_report(folder):
+    for name, limit in (("analysis.json", 32_000_000), ("checkpoint.json", CHECKPOINT_LIMIT)):
+        path = folder / name
+        if not path.is_file() or link(path):
+            continue
+        try:
+            data = load(path, limit)
+        except (Problem, OSError):
+            continue
+        inventory = data.get("inventory")
+        entries = data.get("entries")
+        if (
+            not isinstance(inventory, dict)
+            or not all(
+                type(inventory.get(key)) is int
+                for key in ("inspected", "candidates", "deferred", "unscanned", "skipped")
+            )
+            or not isinstance(inventory.get("unreadable"), list)
+            or not isinstance(inventory.get("other_readers"), dict)
+            or not isinstance(entries, list)
+            or len(entries) > 20
+            or not all(_valid_entry(row) for row in entries)
+        ):
+            continue
+        result = {
+            "snapshot_sha256": data.get("snapshot_sha256")
+            if isinstance(data.get("snapshot_sha256"), str)
+            else "",
+            "commit": data.get("commit") if isinstance(data.get("commit"), str) else None,
+            "inventory": inventory,
+            "entries": entries,
+        }
+        checkpoint = data.get("checkpoint")
+        if isinstance(checkpoint, dict):
+            result["checkpoint"] = {
+                "completed": count_from(checkpoint.get("completed")),
+                "total": count_from(checkpoint.get("total")),
+                "stage": checkpoint.get("stage")
+                if isinstance(checkpoint.get("stage"), str)
+                else "entries",
+            }
+            for field in ("missing", "generated"):
+                if field in checkpoint:
+                    result["checkpoint"][field] = count_from(checkpoint[field])
+        return result
+    return {}
+
+
+def _completion_message(prefix, suffix, partial, audit_timeout=False):
+    checkpoint = partial.get("checkpoint", {})
+    completed = checkpoint.get("completed", len(partial.get("entries", [])))
+    total = checkpoint.get("total", completed)
+    if not total:
+        return prefix + suffix
+    if audit_timeout and completed == total and checkpoint.get("stage") == "audit":
+        middle = f"已保留 {completed}/{total} 个入口，数值对照未完成。"
+    else:
+        middle = f"已保留 {completed}/{total} 个已完成入口。"
+    return prefix + middle + suffix
+
+
+def write_run_log(folder, result, steps):
+    lines = [f"FrameSprout {__version__}", f"mode: {result.get('mode', '')}"]
+    if result.get("repo"):
+        lines.append("repo: " + _safe_text(result["repo"], 300))
+    for step in steps[:32]:
+        lines.append("progress: " + _safe_text(step, 400))
+    lines.append(f"status: {result.get('status', 'error')}")
+    if result.get("error"):
+        lines.append("error: " + _safe_text(result["error"], 1200))
+    if result.get("worker_log"):
+        lines.append("worker_log: " + _safe_text(result["worker_log"], 80))
+    raw = ("\n".join(lines) + "\n").encode("utf-8", "ignore")
+    if len(raw) > RUN_LOG_LIMIT:
+        raw = raw[-RUN_LOG_LIMIT:].decode("utf-8", "ignore").encode("utf-8", "ignore")
+    with (folder / "run.log").open("xb") as out:
+        out.write(raw)
+
+
+def isolated(data, options, folder, base_data=b"", cancel=None):
     if base_data:
         options = {**options, "base_size": len(base_data)}
     payload = json.dumps(options, ensure_ascii=False).encode("utf8") + b"\n"
@@ -94,31 +316,108 @@ def isolated(data, options, folder, base_data=b""):
     ]
     if getattr(sys, "frozen", False):
         command = [sys.executable, "--framesprout-worker"]
+    check_cancelled(cancel)
     proc = subprocess.Popen(
         command,
         cwd=folder,
-        env=environment(folder / "runtime"),
+        env=_isolated_environment(folder),
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=(os.name == "posix"),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    stop, exceeded = threading.Event(), threading.Event()
-    watcher = threading.Thread(target=monitor, args=(proc, stop, exceeded), daemon=True)
+    job = job_guard(proc)
+    stop_event, exceeded = threading.Event(), threading.Event()
+    watcher = threading.Thread(target=monitor, args=(proc, stop_event, exceeded, cancel), daemon=True)
     watcher.start()
+    diagnostics = {"bytes": 0}
+    feeder = threading.Thread(
+        target=_feed_process, args=(proc, payload + data + base_data), daemon=True
+    )
+    reader = threading.Thread(target=drain_stderr, args=(proc.stderr, diagnostics), daemon=True)
+    feeder.start()
+    reader.start()
+    timed_out = False
+    cleanup_error = ""
     try:
-        proc.communicate(payload + data + base_data, timeout=120 if options.get("audit") else 90)
-    except subprocess.TimeoutExpired as exc:
-        raise Problem("分析超时，请用 --entry 缩小范围或加 --no-history 跳过历史。") from exc
+        proc.wait(timeout=TIMEOUT_AUDIT if options.get("audit") else TIMEOUT_STANDARD)
+    except subprocess.TimeoutExpired:
+        timed_out = True
     finally:
-        stop.set()
+        stop_event.set()
         if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            try:
+                stop_process(proc)
+            except Problem as exc:
+                cleanup_error = str(exc)
+        if not job.close():
+            try:
+                cleanup_residual(proc.pid)
+            except Problem as exc:
+                cleanup_error = cleanup_error or str(exc)
+        feeder.join(1)
+        reader.join(1)
         watcher.join(1)
-    require(not exceeded.is_set(), "分析超出内存预算，请只选一个入口。")
-    require(proc.returncode == 0, "仓库分析进程提前结束。可用 --entry 指定较小的脚本。")
-    return load(folder / "analysis.json", 32_000_000)
+    cancelled = bool(cancel is not None and cancel.is_set())
+    stderr_bytes = diagnostics["bytes"]
+    diagnostic = [
+        "worker diagnostics",
+        f"exit_code: {proc.returncode}",
+        f"stderr_bytes: {stderr_bytes}",
+    ]
+    if "category" in diagnostics:
+        diagnostic.append("category: " + diagnostics["category"])
+    if reader.is_alive() or diagnostics.get("incomplete"):
+        diagnostic.append("stderr_complete: false")
+    log_field = {}
+    if stderr_bytes or timed_out or exceeded.is_set() or proc.returncode:
+        log_text = "\n".join(diagnostic) + "\n"
+        if len(log_text.encode("utf8")) > DIAGNOSTIC_LIMIT:
+            log_text = log_text.encode("utf8")[:DIAGNOSTIC_LIMIT].decode("utf8", "ignore")
+        try:
+            with (folder / "worker.log").open("x", encoding="utf8", newline="\n") as out:
+                out.write(log_text)
+            log_field["worker_log"] = "worker.log"
+        except OSError:
+            log_field["log_warning"] = "无法写入 worker.log。"
+    failure = None
+    if cancelled:
+        failure = ("分析已取消，", "请重新运行。")
+    elif timed_out:
+        failure = (
+            "分析超时，",
+            "请用 --entry 缩小范围或加 --no-history 跳过历史。",
+        )
+    elif exceeded.is_set():
+        failure = ("分析超出内存预算，", "请只选一个入口。")
+    elif proc.returncode:
+        failure = ("仓库分析进程提前结束，", "可用 --entry 指定较小的脚本。")
+    if failure:
+        partial = _preserved_report(folder)
+        message = _completion_message(
+            *failure,
+            partial,
+            audit_timeout=timed_out and bool(options.get("audit")),
+        )
+        return {
+            **partial,
+            "error": message + cleanup_error,
+            **({"timed_out": True} if timed_out else {}),
+            **({"cancelled": True} if cancelled else {}),
+            **log_field,
+        }
+    if cleanup_error:
+        return {**_preserved_report(folder), "error": cleanup_error, **log_field}
+    report = load(folder / "analysis.json", 32_000_000)
+    try:
+        checkpoint = folder / "checkpoint.json"
+        if checkpoint.is_file() and not link(checkpoint):
+            checkpoint.unlink()
+    except OSError:
+        report["checkpoint_warning"] = "完整结果已生成，临时进度文件仍在运行目录中。"
+    report.update(log_field)
+    return report
 
 
 def summarize(result):
@@ -129,6 +428,11 @@ def summarize(result):
     result["counts"] = counts
     result["missing"] = sum(v["state"] == "missing" for row in entries for v in row["inputs"].values())
     result["generated"] = sum(len(row["generated"]) for row in entries)
+    for field in ("missing", "generated"):
+        if field in result.get("checkpoint", {}):
+            result[field] = result["checkpoint"][field]
+    if result.get("timed_out"):
+        return "timeout", 2
     if result.get("error"):
         return "error", 2
     if not entries:
@@ -161,8 +465,14 @@ def archive_bytes(root, filename):
     return data
 
 
-def run_repository(args, root, progress=lambda text: None):
+def run_repository(args, root, progress=lambda text: None, cancel=None):
     from .cli import run_dir
+
+    steps = []
+
+    def note(text):
+        steps.append(_safe_text(text, 400))
+        progress(text)
 
     result = {
         "version": __version__,
@@ -176,6 +486,7 @@ def run_repository(args, root, progress=lambda text: None):
     }
     folder = None
     try:
+        check_cancelled(cancel)
         require(
             bool(args.address) ^ bool(args.archive),
             "请提供一个 GitHub 仓库地址，或用 --archive 选择 ZIP。",
@@ -208,28 +519,35 @@ def run_repository(args, root, progress=lambda text: None):
             options["hints"] = validate_hints(load(contained(root, args.hints)))
         if args.archive:
             require(not args.ref, "本地 ZIP 无需 --ref。")
-            progress("正在检查本地 ZIP")
+            note("正在检查本地 ZIP")
             result["repo"] = "本地 ZIP"
+            check_cancelled(cancel)
             data = archive_bytes(root, args.archive)
             if args.base_archive:
+                check_cancelled(cancel)
                 base_data = archive_bytes(root, args.base_archive)
         else:
             repo, url = github_url(args.address, args.ref)
             result["repo"] = repo
             base_url = github_url(args.address, args.base_ref)[1] if args.base_ref else None
-            progress(f"正在下载 {repo} 的公开快照")
-            data = download(url)
+            note(f"正在下载 {repo} 的公开快照")
+            data = download(url, cancel) if cancel is not None else download(url)
             if base_url:
-                progress("正在下载指定的对照版本")
-                base_data = download(base_url)
+                check_cancelled(cancel)
+                note("正在下载指定的对照版本")
+                base_data = download(base_url, cancel) if cancel is not None else download(base_url)
                 options["base_ref"] = args.base_ref
             elif args.mode == "replay" and not args.no_history:
                 options["history_repo"] = repo
+        check_cancelled(cancel)
         folder = run_dir(root)
         result["run"] = folder.relative_to(root).as_posix()
-        progress("正在查找脚本和 Notebook、检查输入并处理示例")
-        result.update(isolated(data, options, folder, base_data))
+        note("正在查找脚本和 Notebook、检查输入并处理示例")
+        result.update(isolated(data, options, folder, base_data, cancel))
         result["status"], code = summarize(result)
+    except AnalysisCancelled as exc:
+        result.update(error=str(exc), cancelled=True)
+        code = 2
     except (Problem, OSError, ValueError, RecursionError) as exc:
         result["error"] = (
             str(exc)
@@ -238,6 +556,11 @@ def run_repository(args, root, progress=lambda text: None):
         )
         code = 2
     if folder:
+        try:
+            write_run_log(folder, result, steps)
+            result["log"] = "run.log"
+        except (OSError, ValueError):
+            result["log_warning"] = "无法写入 run.log。"
         try:
             dump(folder / "report.json", result)
             with (folder / "report.html").open("x", encoding="utf8") as out:

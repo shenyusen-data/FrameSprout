@@ -6,8 +6,10 @@ inside the explicitly trusted interpreter.
 
 import builtins
 import functools
+import hashlib
 import json
 import runpy
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -16,6 +18,7 @@ ROOT = Path.cwd().resolve()
 READS = set()
 JOINS = []
 DISPLAY = []
+TARGET = {}
 PRINT = builtins.print
 READ_CSV = pd.read_csv
 OBJECTS = (pd.DataFrame, pd.Series)
@@ -39,8 +42,15 @@ def observe(obj):
 
 
 def capture_print(*args, **kwargs):
-    for arg in args:
-        observe(arg)
+    if not TARGET:
+        for arg in args:
+            observe(arg)
+    elif TARGET.get("active", True) and "arg" in TARGET:
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__") == "__main__" and caller.f_lineno == TARGET["line"]:
+            DISPLAY.clear()
+            if TARGET["arg"] < len(args):
+                observe(args[TARGET["arg"]])
     return PRINT(*args, **kwargs)
 
 
@@ -82,11 +92,22 @@ def finish(namespace, names, dest, capture=None):
         json.dump(result, f)
 
 
+def cell_start(info):
+    # An included helper may return a scalar. Never reuse a previous cell's
+    # table, or an incidental print inside the helper, in that case.
+    TARGET["active"] = hashlib.sha256(info.raw_cell.strip().encode()).hexdigest() == TARGET["cell"]
+    if TARGET["active"]:
+        DISPLAY.clear()
+
+
 def cell_end(result):
-    observe(result.result)
+    if not TARGET or (TARGET.get("active") and "arg" not in TARGET):
+        observe(result.result)
 
 
-def install():
+def install(target=None):
+    if target:
+        TARGET.update(target)
     pd.read_csv = read
     pd.merge = wrap_merge(pd.merge)
     pd.DataFrame.merge = wrap_merge(pd.DataFrame.merge)
@@ -96,4 +117,6 @@ def install():
     except AttributeError:
         return
     if shell:
+        if TARGET:
+            shell.events.register("pre_run_cell", cell_start)
         shell.events.register("post_run_cell", cell_end)

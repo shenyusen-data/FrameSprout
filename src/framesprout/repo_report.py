@@ -4,6 +4,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .charts import svg
+from .model import Problem, relpath
 from .report import e
 
 STATUS = {
@@ -15,6 +16,7 @@ STATUS = {
     "failed": "结果未通过",
     "needs_input": "需要复核",
     "error": "处理失败",
+    "timeout": "分析超时",
     "no_entry": "未找到入口",
     "unsupported": "超出回放范围",
 }
@@ -217,18 +219,12 @@ def _display_value(value):
 
 def _download_links(base, hashes):
     links = []
-    base_parts = [
-        quote(part, safe="")
-        for part in str(base).replace("\\", "/").split("/")
-        if part not in ("", ".", "..")
-    ]
     for name in sorted(_safe_dict(hashes)):
-        parts = [
-            quote(part, safe="")
-            for part in str(name).replace("\\", "/").split("/")
-            if part not in ("", ".", "..")
-        ]
-        relative = "/".join([*base_parts, *parts])
+        try:
+            relative = quote(relpath(base) + "/" + relpath(name, (".csv",)), safe="/")
+        except Problem:
+            # Dropping ".." would create a valid-looking link to a different file.
+            continue
         links.append(f'<a download href="{relative}">{e(name)}</a>')
     return "　".join(links) or '<span class="muted">未保存样例文件</span>'
 
@@ -276,8 +272,8 @@ def _audit_diff(diff, title):
             else "全部"
         )
         kind = str(change.get("kind", ""))
-        if kind == "value":
-            field = str(change.get("column", ""))
+        if kind in ("value", "schema"):
+            field = "输出列" if kind == "schema" else str(change.get("column", ""))
             before = _display_value(change.get("before"))
             after = _display_value(change.get("after"))
         elif kind in ("added", "missing", "multiplicity"):
@@ -409,7 +405,7 @@ def audit_section(audit):
             out.append(_audit_steps(full, "left", "对照侧步骤"))
             out.append(_audit_steps(full, "right", "当前侧步骤"))
             if item.get("dir"):
-                directory = str(item["dir"]).strip("/")
+                directory = str(item["dir"])
                 out.append(
                     "<p><b>缩小样例</b>　"
                     + _download_links(directory + "/samples", item.get("sha256"))
@@ -531,6 +527,11 @@ def html_report(result):
     details = ""
     if result.get("error"):
         details += f'<p class="message">{e(result["error"])}</p>'
+    for key in ("checkpoint_warning", "log_warning"):
+        if result.get(key):
+            details += f'<p class="message">{e(result[key])}</p>'
+    if "generated" in result.get("checkpoint", {}):
+        details += "<p>中间进度仅保留汇总，完整入口报告请查看各 case 目录。</p>"
     if inv:
         details += f"<p>发现 {inv['candidates']} 个候选，处理 {len(result['entries'])} 个。缺失输入和模拟样本按入口分别计数。</p>"
         if result["mode"] == "replay":

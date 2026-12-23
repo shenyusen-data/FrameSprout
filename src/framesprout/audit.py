@@ -95,6 +95,8 @@ def total(table):
     if len(cols) != 1:
         return None
     values = [r[cols[0]] for r in table["rows"]]
+    if not values:
+        return None
     if all(type(v) in (int, float) for v in values):
         return round(sum(values), 10)
     return None
@@ -382,6 +384,8 @@ class Audit:
             for change in islice(cases(left.model, frames, extra_filters=right.model.filters), 32):
                 raw = buffers(left.model, change.apply(frames))
                 a, b, diffs, reason = self.pair_result(left, right, raw, role, ordered)
+                repeat = None
+                reductions = {}
                 if not diffs:
                     row["unverified"] += 1
                     row.setdefault("reason", reason or "分组或输出结构不同。")
@@ -394,7 +398,8 @@ class Audit:
                     if reason:
                         notes.append(reason)
                     row["scope_notes"] = list(dict.fromkeys(notes))
-                    if (a, b, diffs, reason) != self.pair_result(left, right, raw, role, ordered):
+                    repeat = self.pair_result(left, right, raw, role, ordered)
+                    if (a, b, diffs, reason) != repeat:
                         row["reason"] = "重复运行结果不一致。"
                         return
                 incompatible = {k: d for k, d in diffs.items() if d["status"] == "unverified"}
@@ -410,7 +415,9 @@ class Audit:
                     if diff["status"] != "different" or (metric, change.kind, change.column) in matched:
                         continue
                     full = self.details(a, b, metric, diff)
-                    if self.pair_result(left, right, raw, role, ordered)[2].get(metric) != diff:
+                    if repeat is None:
+                        repeat = self.pair_result(left, right, raw, role, ordered)
+                    if repeat[2].get(metric) != diff:
                         row["unverified"] += 1
                         row["reason"] = "同一输入的差异无法重现。"
                         continue
@@ -419,12 +426,19 @@ class Audit:
                     for n in [2] if role == "shared" else [1, 2]:
                         if n >= count:
                             continue
-                        reduced = buffers(left.model, change.apply(prefix(frames, n)))
-                        sx, sy, ds, _ = self.pair_result(left, right, reduced, role, ordered)
+                        cached = reductions.get(n)
+                        if cached is None:
+                            reduced = buffers(left.model, change.apply(prefix(frames, n)))
+                            primary = self.pair_result(left, right, reduced, role, ordered)
+                            cached = reductions[n] = [reduced, primary, None]
+                        reduced, primary, repeated = cached
+                        sx, sy, ds, _ = primary
                         d = ds.get(metric)
                         if not d or d["status"] != "different" or not same_symptom(diff, d, metric):
                             continue
-                        if self.pair_result(left, right, reduced, role, ordered)[2].get(metric) != d:
+                        if repeated is None:
+                            repeated = cached[2] = self.pair_result(left, right, reduced, role, ordered)
+                        if repeated[2].get(metric) != d:
                             continue
                         small_data, small, count = reduced, self.details(sx, sy, metric, d), n
                         break

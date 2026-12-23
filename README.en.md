@@ -4,7 +4,9 @@ Generate small CSV fixtures for a pandas project whose data cannot ship with the
 
 [中文](README.md) · [Examples](examples) · [Local regression guide](docs/REGRESSION.md) · [Test evidence](docs/TESTING.md) · [Optional value-test Actions template](docs/regression.yml)
 
-## 0.4.0 · From missing data to numerical regression
+## 0.4.x · From missing data to numerical regression
+
+This source is the 0.4.1 repair candidate. Public download links still refer to the released v0.4.0; use the corresponding local source/build for 0.4.1 behavior.
 
 Start with one public GitHub URL. FrameSprout discovers pandas scripts and notebooks, infers missing CSV inputs, generates related synthetic tables and performs bounded replay without executing repository Python. It can also compare complete small outputs and pre-chart grouped metrics across synthetic input perturbations, entries sharing the same canonical table, and an explicitly selected or automatically located older revision. Findings stay marked “for review” and include reduced input evidence when a difference reproduces reliably.
 
@@ -35,9 +37,9 @@ framesprout pin .framesprout/runs/RUN_ID
 framesprout verify --trusted
 ```
 
-`record` generates reproducible synthetic control and perturbation cases, runs each twice in independent copies, and refuses unstable candidates. `pin` validates the candidate, source and input hashes, then creates a self-contained `framesprout.cases.json`; it never overwrites an existing suite. `verify` checks input fingerprints and schema drift, executes each saved input twice, and compares complete small outputs. Exit code 0 means all values match, 1 means a clear structural or numerical difference, and 2 means unverified due to missing dependencies, timeouts, instability, tampering or unsupported output.
+`record` generates reproducible synthetic control and perturbation cases, runs each twice in independent copies, and refuses unstable candidates. `pin` validates the candidate, source and input hashes, then creates a self-contained `framesprout.cases.json`; it never overwrites an existing suite. `verify` checks input fingerprints and schema drift, executes each saved input twice, and compares complete small outputs. Exit code 0 means all values match, 1 means a clear structural or numerical difference, and 2 means unverified due to missing dependencies, timeouts, instability, invalid input fingerprints, a source mismatch between the start and end of execution, or unsupported output. Changes to source since recording are allowed; the report contains baseline and current source fingerprints. These are diagnostic checks, not tamper protection. A pass does not certify source identity or make unreviewed code safe to run.
 
-Use `--samples reviewed-dir` to record reviewed synthetic CSV inputs instead of generated ones. Use repeatable `--key` to name grouping columns, `--ordered` when row order matters such as rankings, and `--atol` for a finite absolute numeric tolerance. The default requires exact values and ignores row order for unordered aggregates. Explicitly list local helper modules with repeatable `--include`; FrameSprout does not install project dependencies. Output budgets are 2,000 rows, 10,000 cells and 384,000 JSON bytes per table. See the [regression guide](docs/REGRESSION.md) for Chinese instructions and the [optional read-only Actions template](docs/regression.yml), which is not enabled in this repository. Standard GitHub-hosted public runners are typically free, while private overage, storage or larger runners may cost money.
+Use `--samples reviewed-dir` to record reviewed synthetic CSV inputs instead of generated ones. Use repeatable `--key` to name grouping columns, `--ordered` when row order matters such as rankings, and `--atol` for a finite absolute numeric tolerance. The default requires exact values and ignores row order for unordered aggregates. Explicitly list local helper modules with repeatable `--include`; FrameSprout does not install project dependencies. Output budgets are 2,000 rows, 10,000 cells and 384,000 JSON bytes per table. In 0.4.1, CSV output fields are compared as text (including leading zeros and missing-value spellings), while numeric tolerances apply to numeric table values. Empty outputs can be legitimate. Review older suites before upgrading, especially CSV and included-helper outputs; never silently replace a reviewed baseline. See the [regression guide](docs/REGRESSION.md) for Chinese instructions and the [optional read-only Actions template](docs/regression.yml), which is not enabled in this repository. Standard GitHub-hosted public runners are typically free, while private overage, storage or larger runners may cost money.
 
 Version 0.3 replay features remain: parent-relative paths inside the archive, virtual notebook upload names, inferred domain examples, string splitting, indexing, concatenation, grouping and one-hot encoding. The runner includes scikit-learn for bounded synthetic-only train/test split and one random forest fit. Synthetic predictions test pipeline mechanics and provide no evidence of predictive accuracy.
 
@@ -59,7 +61,7 @@ Open `report.html` at the path printed by the CLI. It includes field evidence, p
 
 ## Use in a repository
 
-Install from the source root with `python -m pip install .` for analysis only, `python -m pip install ".[runner]"` for Python execution, or the notebook extra above for both scripts and notebooks. To install the downloaded wheel with all runtime extras, run `python -m pip install "./framesprout-0.4.0-py3-none-any.whl[runner,notebook]"` from its directory. Install any other reviewed project dependencies in the same environment.
+Install from the source root with `python -m pip install .` for analysis only, `python -m pip install ".[runner]"` for Python execution, or the notebook extra above for both scripts and notebooks. To install a downloaded wheel with all runtime extras, run `python -m pip install "./framesprout-0.4.x-py3-none-any.whl[runner,notebook]"` after replacing `0.4.x` with the matching release or local candidate file. Install any other reviewed project dependencies in the same environment.
 
 From the working directory normally used by the entry, choose a stage.
 

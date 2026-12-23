@@ -107,6 +107,12 @@ def trusted_report(report):
     ]
     if "error" in report:
         out.append(f'<p class="message">{e(report["error"])}</p>')
+    if (
+        "baseline_source" in report
+        and "source" in report
+        and report["source"] != report["baseline_source"]
+    ):
+        out.append('<p class="notice">当前源码与记录时不同。复测检查输出，源文件指纹见下方。</p>')
     if report["status"] == "ready":
         out.append(
             f'<p>先核对下方的模拟表与输出。确认这些结果符合业务规则后，在项目目录保存。</p><code>framesprout pin {e(report["run"])}</code><p>只保存一组可追加 <code>--case case-01</code>。之后执行 <code>framesprout verify --trusted</code>。</p><a href="candidate.json">查看完整候选样例</a>'

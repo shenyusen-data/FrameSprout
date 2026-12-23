@@ -13,6 +13,10 @@ from .semantics import infer_domains
 from .snapshot_paths import SnapshotFile, join_path
 
 UNKNOWN = object()
+# A value from an explicitly staged module. Its runtime type is checked by
+# the trusted worker. Never import a project module during analysis.
+HELPER = object()
+HELPER_RESULT = object()
 OPS = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
 REVERSE = {">": "<", ">=": "<=", "<": ">", "<=": ">=", "==": "==", "!=": "!="}
 TYPES = {
@@ -92,8 +96,16 @@ def read_units(path: Path):
 
 
 class Analyzer:
-    def __init__(self, entry: str, hints: dict, *, paths=None):
+    def __init__(self, entry: str, hints: dict, *, paths=None, include=()):
         self.paths = paths
+        self.included = set()
+        for name in include:
+            path = PurePosixPath(name).with_suffix("")
+            if path.name == "__init__":
+                path = path.parent
+            self.included.add(".".join(path.parts))
+            if path.is_relative_to(PurePosixPath(entry).parent):
+                self.included.add(".".join(path.relative_to(PurePosixPath(entry).parent).parts))
         self.model = Analysis(entry, hints=hints)
         self.env = {"__file__": SnapshotFile(entry) if paths else entry}
         self.shared = {}
@@ -367,12 +379,14 @@ class Analyzer:
         loc = isinstance(left, ast.Attribute) and left.attr in ("loc", "iloc")
         if loc:
             require(
-                self.paths or left.attr != "iloc",
+                self.paths or left.attr != "iloc" or isinstance(node.slice, ast.Slice),
                 "Positional iloc cannot identify input columns. Use named columns.",
             )
             left = left.value
         obj = self.value(left)
         sub = self.value(node.slice)
+        if obj is HELPER_RESULT:
+            return HELPER_RESULT
         if loc and node.value.attr == "iloc":
             if isinstance(obj, Series):
                 return (
@@ -651,9 +665,20 @@ class Analyzer:
                 return ser
             return UNKNOWN
         if method == "print":
-            if not self.stack and any(isinstance(v, (Frame, Series)) for v in args):
-                self.model.result = "@display"
+            if not self.stack:
+                for i, arg in enumerate(args):
+                    if isinstance(arg, (Frame, Series)) or arg is HELPER_RESULT:
+                        self.model.result = "@display"
+                        self.model.helper_display = (
+                            {"line": node.lineno, "arg": i, "cell": self.cell}
+                            if arg is HELPER_RESULT
+                            else {}
+                        )
             return UNKNOWN
+        if obj is HELPER_RESULT and method == "to_csv":
+            return self.frame_call(node, Frame([]), method, args, kw)
+        if obj is HELPER or obj is HELPER_RESULT or self.env.get(fname) is HELPER:
+            return HELPER_RESULT
         if fname in ("Path.cwd", "pathlib.Path.cwd"):
             return PurePosixPath(".")
         if fname in ("Path", "pathlib.Path", "os.path.join", "os.path.dirname") or (
@@ -802,6 +827,8 @@ class Analyzer:
             ):
                 return node.attr
             obj = self.value(node.value)
+            if obj is HELPER or obj is HELPER_RESULT:
+                return obj
             if isinstance(obj, PurePosixPath) and node.attr == "parent":
                 return obj.parent
             if isinstance(obj, Series):
@@ -911,8 +938,11 @@ class Analyzer:
     def assign(self, target, what, node):
         if isinstance(target, ast.Name):
             self.env[target.id] = what
-            if not self.stack and isinstance(what, (Frame, Series)) and not what.grouped:
-                self.model.result = target.id
+            if not self.stack:
+                if what is HELPER_RESULT or (isinstance(what, (Frame, Series)) and not what.grouped):
+                    self.model.result = target.id
+                elif self.model.result == target.id:
+                    self.model.result = ""
         elif isinstance(target, ast.Subscript):
             key = target.slice
             obj = target.value
@@ -998,6 +1028,8 @@ class Analyzer:
                             self.pandas.add(a.asname or "pandas")
                         elif a.name == "numpy":
                             self.numpy.add(a.asname or "numpy")
+                        elif a.name in self.included:
+                            self.env[a.asname or a.name.split(".")[0]] = HELPER
                 elif (
                     self.paths
                     and isinstance(s, ast.ImportFrom)
@@ -1009,6 +1041,12 @@ class Analyzer:
                 elif isinstance(s, ast.ImportFrom) and s.module == "pandas":
                     for a in s.names:
                         self.imports[a.asname or a.name] = a.name
+                elif isinstance(s, ast.ImportFrom) and self.included:
+                    for a in s.names:
+                        if s.module in self.included or f"{s.module}.{a.name}" in self.included:
+                            if a.name == "*":
+                                self.warn(s, "Use named imports for included helpers.")
+                            self.env[a.asname or a.name] = HELPER
                 elif isinstance(s, ast.FunctionDef):
                     self.env[s.name] = s
                 elif isinstance(s, ast.Return):
@@ -1021,11 +1059,12 @@ class Analyzer:
                     val = self.value(s.value)
                     if (
                         self.cell
-                        and isinstance(val, (Frame, Series))
+                        and (isinstance(val, (Frame, Series)) or val is HELPER_RESULT)
                         and s == body[-1]
                         and not self.stack
                     ):
                         self.model.result = "@display"
+                        self.model.helper_display = {"cell": self.cell} if val is HELPER_RESULT else {}
                 elif (
                     isinstance(s, ast.If)
                     and isinstance(s.test, ast.Compare)
@@ -1196,5 +1235,5 @@ def provisional_type(name: str):
     return "string"
 
 
-def analyze(path: Path, entry: str, hints=None):
-    return Analyzer(entry, hints or {}).run(path)
+def analyze(path: Path, entry: str, hints=None, *, include=()):
+    return Analyzer(entry, hints or {}, include=include).run(path)

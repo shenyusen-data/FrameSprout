@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import io
 from dataclasses import dataclass, field
 
 import pandas as pd
 
 from .model import Problem, Unsupported
 from .replay import AGGS, TABLE, Groups, Replay
-from .values import freeze
+from .values import freeze, freeze_csv
 
 
 @dataclass
@@ -115,13 +114,11 @@ def observe(target, data, ordered=False):
         try:
             if "file" in rule:
                 raw = vm.outputs[rule["file"]]
-                obj = pd.read_csv(io.BytesIO(raw), nrows=2001)
-                name = "file:" + rule["file"]
+                result.outputs["file:" + rule["file"]] = freeze_csv(raw, ordered=ordered)
             else:
                 key = rule["variable"]
                 obj = vm.display if key == "@display" else vm.env.get(key)
-                name = "variable:" + key
-            result.outputs[name] = freeze(obj, ordered=ordered)
+                result.outputs["variable:" + key] = freeze(obj, ordered=ordered)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
             result.stop = "无法取得完整的小型输出表。"
             result.outputs = {}

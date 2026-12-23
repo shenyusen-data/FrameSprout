@@ -6,8 +6,10 @@ import copy
 import csv
 import io
 import json
+import os
+import tempfile
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from .analyze import Analyzer
 from .generate import accepts, save_samples, synthesize
@@ -17,6 +19,90 @@ from .scenarios import csv_bytes
 from .semantics import LABELS
 from .snapshot import MIB, Snapshot
 from .snapshot_paths import SnapshotPaths
+
+CHECKPOINT_LIMIT = 8_000_000
+
+
+def _checkpoint_bytes(report, completed, total, stage, limit=CHECKPOINT_LIMIT):
+    """Keep committed entry results if the worker stops before the final report."""
+    view = {k: report.get(k) for k in ("snapshot_sha256", "commit", "inventory")}
+    view["checkpoint"] = {"completed": completed, "total": total, "stage": stage}
+    entries = view["entries"] = []
+    for row in report["entries"]:
+        item = {
+            k: row[k]
+            for k in (
+                "entry",
+                "dir",
+                "status",
+                "inputs",
+                "generated",
+                "existing",
+                "checks",
+                "at",
+                "preview",
+                "partial_preview",
+                "merge_rows",
+                "aligned",
+                "reads",
+            )
+            if k in row
+        }
+        if row.get("error"):
+            item["error"] = row["error"][:1000]
+        entries.append(item)
+
+    def encoded():
+        return json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+            "utf8"
+        )
+
+    raw = encoded()
+    if len(raw) <= limit:
+        return raw
+    # Drop previews and column evidence before sacrificing completed counts.
+    for i, row in enumerate(entries):
+        entries[i] = {
+            key: row[key]
+            for key in ("entry", "dir", "status", "generated", "at", "error")
+            if key in row
+        }
+        entries[i]["inputs"] = {name: {"state": v["state"]} for name, v in row["inputs"].items()}
+    raw = encoded()
+    if len(raw) <= limit:
+        return raw
+    saved = view["checkpoint"]
+    saved["missing"] = sum(v["state"] == "missing" for r in entries for v in r["inputs"].values())
+    saved["generated"] = sum(len(r["generated"]) for r in entries)
+    for row in entries:
+        row.update(inputs={}, generated=[])
+    inventory = view["inventory"]
+    view["inventory"] = {
+        **{
+            k: inventory.get(k, 0)
+            for k in ("inspected", "candidates", "deferred", "unscanned", "skipped")
+        },
+        "unreadable": [],
+        "other_readers": {},
+    }
+    raw = encoded()
+    require(len(raw) <= limit, "无法在大小限制内保存进度。")
+    return raw
+
+
+def _write_checkpoint(path, report, completed, total, stage):
+    raw = _checkpoint_bytes(report, completed, total, stage)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def locate(snapshot, entry, table, paths=None):
@@ -427,7 +513,7 @@ def process(snapshot, name, units, options, folder, record, prepared, candidates
     execute(model, units, buffers, record["expect"], folder, record, bool(existing), paths)
 
 
-def evaluate(data, options, folder, base_data=b""):
+def evaluate(data, options, folder, base_data=b"", checkpoint=None):
     snap = Snapshot(data)
     if options["mode"] == "trusted":
         require(
@@ -439,6 +525,17 @@ def evaluate(data, options, folder, base_data=b""):
         )
     info, entries = snap.discover(options.get("entry"), options["limit"])
     report = {"snapshot_sha256": snap.digest, "commit": snap.commit, "inventory": info, "entries": []}
+    checkpoint = Path(checkpoint) if checkpoint else None
+
+    def save_checkpoint(completed, stage):
+        if checkpoint is None:
+            return
+        try:
+            _write_checkpoint(checkpoint, report, completed, len(entries), stage)
+        except (OSError, TypeError, ValueError, RecursionError, Problem) as exc:
+            report["checkpoint_warning"] = f"{type(exc).__name__} · 未能保存中间进度。"
+
+    save_checkpoint(0, "prepare")
     prepared, candidates = prepare_entries(snap, entries, options)
     targets = [] if options.get("audit") and options["mode"] == "replay" else None
     for i, (name, units) in enumerate(entries, 1):
@@ -467,6 +564,7 @@ def evaluate(data, options, folder, base_data=b""):
         dump(sub / "report.json", record)
         if record.get("schema"):
             ai_handoff(sub, record, record["schema"])
+        save_checkpoint(i, "audit" if targets is not None and i == len(entries) else "entries")
     if targets is not None:
         try:
             from .audit import audit
@@ -492,7 +590,13 @@ def worker():
         require(0 <= base_size <= 40 * MIB, "旧版快照大小无效。")
         data = sys.stdin.buffer.read(40 * MIB + 1 + base_size)
         split = len(data) - base_size
-        report = evaluate(data[:split], opts, Path.cwd(), data[split:])
+        report = evaluate(
+            data[:split],
+            opts,
+            Path.cwd(),
+            data[split:],
+            checkpoint=Path("checkpoint.json"),
+        )
     except Problem as exc:
         report = {"error": str(exc)}
     except Exception as exc:

@@ -8,7 +8,7 @@ import operator
 import random
 import re
 from collections.abc import Iterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 
@@ -35,12 +35,30 @@ def accepts(value, rule):
         return False
 
 
-def format_date(day, fmt):
+def _date_pattern(fmt):
     pattern = fmt or "%Y-%m-%d"
     require(
         len(pattern) <= 64 and not re.search(r"%(?![YymdHMSf%])", pattern),
         "Unsupported date format. Supply dates using %Y, %m, %d, %H, %M or %S.",
     )
+    return pattern
+
+
+def _parse_date(value, fmt):
+    pattern = _date_pattern(fmt)
+    try:
+        return datetime.strptime(value, pattern).date()
+    except re.error as exc:
+        raise Problem("Invalid date format. Use each date component once.") from exc
+    except ValueError:
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+
+
+def format_date(day, fmt):
+    pattern = _date_pattern(fmt)
     return day.strftime(pattern)
 
 
@@ -54,7 +72,7 @@ def compatible(value, kind):
     return isinstance(value, str) and value != ""
 
 
-def boundaries(kind, rules):
+def _boundaries(kind, rules, fmt=""):
     numbers = []
     for rule in rules:
         for x in rule["values"]:
@@ -66,16 +84,21 @@ def boundaries(kind, rules):
                     if compatible(z, kind):
                         yield z
             if kind == "date" and isinstance(x, str):
-                try:
-                    day = date.fromisoformat(x)
-                    yield (day + timedelta(days=1)).isoformat()
-                    yield (day - timedelta(days=1)).isoformat()
-                except (ValueError, OverflowError):
-                    pass
+                day = _parse_date(x, fmt)
+                if day is not None:
+                    try:
+                        yield format_date(day + timedelta(days=1), fmt)
+                        yield format_date(day - timedelta(days=1), fmt)
+                    except (ValueError, OverflowError):
+                        pass
     if kind == "number":
         ns = sorted(set(numbers))
         for a, b in pairwise(ns):
             yield (a + b) / 2
+
+
+def boundaries(kind, rules):
+    yield from _boundaries(kind, rules)
 
 
 def candidate(kind, col, i, rng, is_key):
@@ -131,7 +154,7 @@ def pool_for(cols: list[Column], rules, seed, rows, joined):
                 if all(x in c.values for c in set_cols):
                     yield x
             return
-        yield from boundaries(kind, rules)
+        yield from _boundaries(kind, rules, template.fmt)
         for i in range(max(rows, 32)):
             yield candidate(kind, template, i, rng, joined)
 

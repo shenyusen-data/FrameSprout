@@ -23,14 +23,16 @@ from .config import (
     validate_hints,
 )
 from .generate import save_samples, synthesize
-from .model import Problem, contained, dump, link, load, relpath, require
+from .model import Problem, contained, dump, existing_run, link, load, relpath, require
 from .report import write_reports
 from .runner import run
 
 
 def parser():
     p = argparse.ArgumentParser(
-        prog="framesprout", description="Grow deterministic example CSV files from pandas code."
+        prog="framesprout",
+        description="Grow deterministic example CSV files from pandas code.",
+        allow_abbrev=False,
     )
     p.add_argument("--version", action="version", version="%(prog)s " + __version__)
     sub = p.add_subparsers(dest="action", required=True)
@@ -39,7 +41,7 @@ def parser():
         ("generate", "Also write synthetic CSVs. No project execution."),
         ("check", "Run one explicitly trusted entry in an independent working copy."),
     ):
-        a = sub.add_parser(action, help=desc)
+        a = sub.add_parser(action, help=desc, allow_abbrev=False)
         a.add_argument(
             "entry", nargs="?", help="Relative .py or .ipynb path. Omit if a contract selects it."
         )
@@ -74,7 +76,11 @@ def parser():
 
     add_parser(sub)
     add_parsers(sub)
-    a = sub.add_parser("accept", help="Create a new contract from a verified run, never replace one.")
+    a = sub.add_parser(
+        "accept",
+        help="Create a new contract from a verified run, never replace one.",
+        allow_abbrev=False,
+    )
     a.add_argument("run", help="Path to a passed run under .framesprout/runs/.")
     a.add_argument("--json", action="store_true")
     return p
@@ -118,7 +124,7 @@ def analyze_run(args, root, folder, result):
     seed = positive(
         cfg["seed"] if cfg else args.seed if args.seed is not None else 42, "seed", 2**32 - 1, 0
     )
-    model = analyze(path, entry, hints)
+    model = analyze(path, entry, hints, include=include)
     expect = cfg["expect"] if cfg else hints.get("expect", model.default_expect())
     schema = model.schema()
     result.update(
@@ -256,13 +262,29 @@ def display(result, as_json):
         print("  Created framesprout.json. Use check --trusted --frozen to verify it.")
 
 
+def configure_output(args):
+    if hasattr(sys.stdout, "reconfigure"):
+        if getattr(args, "json", False):
+            sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+        else:
+            sys.stdout.reconfigure(errors="backslashreplace")
+
+
 def main(argv=None):
+    from .snapshot import SLUG
+
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and (argv[0].startswith("https://") or ("/" in argv[0] and not argv[0].startswith("-"))):
+    if argv and (
+        argv[0].startswith("https://")
+        or (
+            SLUG.fullmatch(argv[0])
+            and not argv[0].lower().endswith((".py", ".ipynb"))
+            and not Path(argv[0]).exists()
+        )
+    ):
         argv.insert(0, "repo")
     args = parser().parse_args(argv)
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="backslashreplace")
+    configure_output(args)
     root = Path.cwd().resolve()
     if args.action in ("record", "pin", "verify"):
         from .regression import command as regression_command
@@ -283,11 +305,7 @@ def main(argv=None):
     code = 2
     try:
         if args.action == "accept":
-            folder_to_approve = (root / args.run).resolve()
-            require(
-                folder_to_approve.parent == root / ".framesprout" / "runs",
-                "Choose a run in this project's .framesprout/runs.",
-            )
+            folder_to_approve = existing_run(root, args.run, "check")
             approve(folder_to_approve, root / "framesprout.json")
             result["status"] = "accepted"
             code = 0

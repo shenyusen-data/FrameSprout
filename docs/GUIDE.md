@@ -6,10 +6,10 @@
 
 ## 安装与目录
 
-项目支持 Python 3.11 以上版本，建议在独立环境中安装。下载了本地 Wheel 时，在它所在的目录运行
+项目支持 Python 3.11 及以上版本，建议在独立环境中安装。以下以本地 0.4.1 候选 Wheel 为例，在制品所在目录运行；若用其他版本，请换成实际文件名：
 
 ```sh
-python -m pip install "./framesprout-0.4.0-py3-none-any.whl[notebook]"
+python -m pip install "./framesprout-0.4.1-py3-none-any.whl[notebook]"
 framesprout --version
 ```
 
@@ -30,7 +30,7 @@ framesprout --version
 | `--frozen` | 要求当前目录已有 `framesprout.json`。即使省略该标志，已有基线也会生效。 |
 | `--draft` | 暂时不使用已有基线。明确给出入口和需要保留的参数。 |
 | `accept` | 使用本次成功运行的目录新建基线。已有基线不会因该命令被覆盖。 |
-| `record`、`pin`、`verify` | v0.4.0 的完整小输出数值回归流程，分别用于准备候选、人工确认保存、复测。需要显式 `--trusted`，详见[回归指南](REGRESSION.md)。 |
+| `record`、`pin`、`verify` | 从 v0.4.0 起提供的小输出数值回归流程：准备候选、人工确认并保存基线、复测。`record` 和 `verify` 会执行代码，需要显式 `--trusted`；`pin` 不执行用户代码，不加该参数。详见[回归指南](REGRESSION.md)。 |
 
 ## 看懂结果
 
@@ -75,14 +75,15 @@ framesprout check main.py --trusted --draft --hints reviewed.json
 - `type` 可选 `integer`、`number`、`boolean`、`string`、`date`。`values` 是允许生成的候选集合，每列最多 100 项。日期可使用 `"format": "%Y/%m/%d"`。格式化与比较以候选值为准，复杂日期解析需要在运行时再验证。
 - 对于 `pd.read_csv(some_function())`，在报告指明的位置给出 `"paths": {"lookup.py:3": "parts.csv"}`。这只指定模拟表放在哪里，目标代码仍须自行解析到该相对路径。Notebook 位置如 `attendance.ipynb:cell 3:1`，单元格编号含 Markdown，从 1 开始。
 - 仅在没有显式关联键时使用 `"joins": [{"left":"a.csv","right":"b.csv","on":["id"]}]`。对于这种隐式关联，左右推断出的同名输入列需要与已确认的键吻合。详见 [Notebook 复核配置](../examples/workshops/reviewed.json)。
-- `expect` 会替代默认输出选择。可指定 `{"variable":"summary","min_rows":2,"columns":["city","total"]}` 或 `{"file":"dispatch.csv","min_rows":1}`。变量须为顶层 DataFrame 或 Series。`@display` 指最后一次捕获的表或序列，来自 print 或 Notebook 单元格结果。命名索引不计入列。文件检查要求有表头、逗号分隔的 UTF-8 CSV，最大 32 MiB。
-- 默认优先检查推断到的输出 CSV，否则使用最后识别的结果变量或显示结果，行数至少为 1。默认结果有时是中间表。对真实项目，建议显式写出最重要的业务输出列和最少行数。
+- `expect` 会替代默认输出选择。可指定 `{"variable":"summary","min_rows":2,"columns":["city","total"]}` 或 `{"file":"dispatch.csv","min_rows":1}`。变量须为顶层 DataFrame 或 Series。`@display` 指最后一次捕获的表或序列，来自 print 或 Notebook 单元格结果。命名索引不计入列。结构检查要求有表头、逗号分隔的 UTF-8 CSV，最大 32 MiB；数值回归快照另有 2,000,000 字节及完整表大小限制，按字段文本比较。
+- 默认优先检查推断到的输出 CSV，否则使用最后识别的结果变量或显示结果，`check` 默认行数至少为 1；0.4.1 的 `record` 默认允许合法空表。默认结果有时是中间表。对真实项目，建议显式写出最重要的业务输出列和最少行数。
 - 配置是声明式 JSON。工具不会主动把数据交给 AI，也不自动加载 AI 的回答。需要帮助时，先检查提示包，再自行交给已有的 AI 工具，复核它返回的字段名、类型、值和路径后使用 `--hints`。
 
 ## 样本为什么能关联
 
 1. 按 Python 语法树跟踪 `read_csv`、列选择、常见算术、改名与派生列。脚本记录行号，Notebook 还记录单元格。推断范围限于入口及可静态追踪的同文件函数。
 2. 将关联键的等值关系合并为若干组，每组共用一列值。多个等值合并可以传递，同名键、异名键和多列键均有覆盖。
+基础合成样本使用共同关联键值，默认不代表真实的一对多、孤立外键或缺失值比例；差分扰动单独覆盖某些异常。
 3. 在边界附近、人工允许值以及由种子生成的候选中找出能满足条件的值。第一行优先同时命中支持的条件，候选允许时另放入不满足条件的对照行。找不到共同样本时停止并提示复核。
 4. 在 `check` 阶段记录实际读取到的表、合并后的行数、指定输出的行数和列名检查。报告中的筛选计数来自输入候选逐条判断，不能代替 pandas 运行时的完整执行轨迹。
 
@@ -103,6 +104,8 @@ framesprout check main.py --trusted --draft --hints reviewed.json
 完整小输出回归的可选模板见 [regression.yml](regression.yml)，使用 `framesprout verify --trusted`，说明见[本地数值回归指南](REGRESSION.md)。两份模板默认都只存放在文档目录，未启用远程工作流。
 
 ## 开发与测试
+
+GUI 需要 Python 安装中的 Tcl/Tk（`python -m tkinter` 可检查）；缺少时请使用有 Tcl/Tk 的 Python 或 Windows 免安装版。没有 Tkinter 的测试环境会跳过相关 GUI 测试，不影响非 GUI 测试。
 
 从源码根目录执行
 

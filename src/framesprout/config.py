@@ -39,7 +39,7 @@ def check_expect(lst):
         else:
             v = item["variable"]
             require(name_ok(v) and (v.isidentifier() or v == "@display"), "Invalid result variable.")
-        positive(item.get("min_rows", 1), "min_rows", 10000000)
+        positive(item.get("min_rows", 1), "min_rows", 10000000, 0)
         require(names(item.get("columns", [])), "Expected a list of distinct column names.")
     return lst
 

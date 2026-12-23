@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import runpy
@@ -20,7 +21,14 @@ def notebook(job, probe, out):
     code = [
         (n, "".join(c["source"])) for n, c in enumerate(raw["cells"], 1) if c.get("cell_type") == "code"
     ]
-    start = f"_framesprout = __import__('runpy').run_path({str(probe)!r})\n_framesprout['install']()"
+    target = job.get("helper_display", {})
+    if target:
+        selected = next(s for n, s in code if f"cell {n}" == target["cell"])
+        target["cell"] = hashlib.sha256(selected.strip().encode()).hexdigest()
+    start = (
+        f"_framesprout = __import__('runpy').run_path({str(probe)!r})\n"
+        f"_framesprout['install']({target!r})"
+    )
     finish = (
         f"_framesprout['finish'](globals(), {job['names']!r}, {str(out)!r}, {job.get('capture')!r})"
     )
@@ -70,7 +78,7 @@ def notebook(job, probe, out):
 
 def script(job, probe, out):
     state = runpy.run_path(str(probe))
-    state["install"]()
+    state["install"](job.get("helper_display"))
     path = Path(job["entry"]).resolve()
     sys.path[:0] = list(dict.fromkeys([str(path.parent), str(Path.cwd())]))
     sys.argv = [job["entry"]]
@@ -91,6 +99,25 @@ def main():
             script(job, probe, out)
     except (Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001 - worker boundary
         error = {"error": type(exc).__name__}
+        # Only known FrameSprout snapshot diagnostics may cross this boundary.
+        # Exception strings from a target script can contain data or credentials.
+        if (
+            isinstance(exc, ValueError)
+            and len(exc.args) == 1
+            and type(exc.args[0]) is str
+            and exc.args[0]
+            in {
+                "Non-finite or unsupported result cell.",
+                "Nested result cells are not supported.",
+                "Expected a bounded table.",
+                "Result is too large or has ambiguous columns.",
+                "Invalid result labels.",
+                "Missing grouping columns.",
+                "Duplicate grouping columns.",
+                "Result exceeds the value snapshot limit.",
+            }
+        ):
+            error["diagnostic"] = exc.args[0]
         for s in traceback.extract_tb(exc.__traceback__):
             if Path(s.filename).name == Path(job["entry"]).name:
                 error["line"] = s.lineno

@@ -18,6 +18,15 @@ class Problem(Exception):
     """Expected failure with a user-safe diagnosis."""
 
 
+class AnalysisCancelled(Problem):
+    """The caller cancelled this repository run."""
+
+
+def check_cancelled(cancel):
+    if cancel is not None and cancel.is_set():
+        raise AnalysisCancelled("分析已取消，请重新运行。")
+
+
 class Unsupported(Exception):
     """The entry would require behavior outside the finite operation set."""
 
@@ -69,6 +78,24 @@ def contained(root: Path, name: str) -> Path:
         require(not link(p), "Links and junctions are not accepted in project paths.")
     require(p.resolve().is_relative_to(root.resolve()), "Path is outside the project.")
     return p
+
+
+def existing_run(root: Path, name: str, purpose="record") -> Path:
+    raw = Path(name)
+    require(
+        not raw.anchor
+        and len(raw.parts) == 3
+        and raw.parts[:2] == (".framesprout", "runs")
+        and re.fullmatch("[A-Za-z0-9_-]+", raw.name),
+        f"Choose a local {purpose} run.",
+    )
+    folder = root / raw
+    require(
+        not any(link(p) for p in (folder.parent.parent, folder.parent, folder))
+        and folder.resolve().parent == root / ".framesprout" / "runs",
+        f"Invalid {purpose} directory.",
+    )
+    return folder
 
 
 def dump(path: Path, obj: Any) -> None:
@@ -173,6 +200,7 @@ class Analysis:
     outputs: list[str] = field(default_factory=list)
     result: str = ""
     hints: dict = field(default_factory=dict)
+    helper_display: dict = field(default_factory=dict)
 
     def note(self, at: str, message: str, *, blocking=True):
         item = {"at": at, "message": message, "level": "error" if blocking else "review"}
@@ -197,9 +225,9 @@ class Analysis:
     def evidence(self):
         return {k: {c: col.evidence for c, col in s.cols.items()} for k, s in self.sources.items()}
 
-    def default_expect(self):
+    def default_expect(self, *, min_rows=1):
         if self.outputs:
-            return [{"file": f, "min_rows": 1, "columns": []} for f in self.outputs]
+            return [{"file": f, "min_rows": min_rows, "columns": []} for f in self.outputs]
         if self.result:
-            return [{"variable": self.result, "min_rows": 1, "columns": []}]
+            return [{"variable": self.result, "min_rows": min_rows, "columns": []}]
         return []
